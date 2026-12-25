@@ -44,7 +44,7 @@ tools/
 
 ## 下载源码
 
-1. 打开仓库页面：<https://github.com/CNADreams/phone-share>
+1. 打开仓库页面：<https://github.com/CNADreams/wenjian-huchuan>
 2. 点击绿色 **Code** 按钮，选择 **Download ZIP**。
 3. 把下载的 ZIP 解压到任意文件夹，例如 `D:\phone-share`。
 
