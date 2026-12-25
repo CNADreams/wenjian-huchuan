@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# PyInstaller 构建产物
+build/
+build_*/
+dist/
+dist_*/
+*.exe
+*.manifest
+
+# 运行期配置与敏感数据
+后台设置.txt
+auth.txt
+authfails.json
+公网地址.txt
+公网访问已启用.txt
+lock.json
+devices.json
+devices.json.bak_*
+messages.json
+messages.json.bak_*
+groups.json
+groups.json.bak_*
+delreq.json
+desktop.json
+seen.json
+port.txt
+share_dir.txt
+.session_key
+server.log
+cloudflared.log
+cloudflared.log.err
+watchdog.log
+清理缓存.log
+*.log
+
+# 运行期目录与用户文件
+cfgbak/
+deleted/
+thumbcache/
+_uploadcache/
+_zipcache/
+访客上传/
+共享文件/
+备份/
+私人空间/
+node_modules/
+
+# 部署与文档中可能包含真实口令
+操作手册.txt
+如何让别人访问.txt
+手机互传-部署包-*.zip
