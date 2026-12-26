@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v9.1 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v10.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -26,7 +26,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '9.1'
+VER = '10.0'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -826,6 +826,8 @@ CID_A_INFO = 2510
 CID_M_PW, CID_M_GUEST, CID_M_BANCFG, CID_M_LOCK, CID_M_UNLOCK = 2601, 2602, 2603, 2604, 2605
 CID_M_CACHE, CID_M_DIAG, CID_M_REFRESH = 2606, 2607, 2608
 CID_M_INFO = 2610
+CID_SYS_REFRESH, CID_SYS_INFO = 2631, 2630
+CID_USER_BTN, CID_SYS_GEAR = 2641, 2642
 
 NAV = [
     ('文件', CID_NAV_FILES), ('分享', CID_NAV_SHARE), ('通知', CID_NAV_NOTICE),
@@ -848,13 +850,14 @@ STATE = {
     'nav': [], 'reg': {}, 'active': None,
     'devid': '', 'chats': [], 'groups': [], 'devs': [], 'delreq': [], 'notes': [],
     'scope': '', 'scope_names': [], 'notice_rows': [], 'qr_png': b'', 'qr_tmp': '', 'qr_for': '', 'grid': None,
+    'who': '管理员', 'who_role': 'owner', 'who_acc': False, 'share_root': '',
 }
 JAR = http.cookiejar.CookieJar()
 OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/9.1')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/10.0')]
 
 
 def load_saved_cookie():
@@ -1039,36 +1042,291 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# -*- coding: utf-8 -*-
+# 桌面软件级偏好：缓存目录 / 关闭行为 / 开机自启（插入到 login_flow 之前）
+PREFS_FILE = os.path.join(CFG_DIR, 'desktop_prefs.json')
+QUIT_FILE = os.path.join(CFG_DIR, '.quit_request')
+PREFS = {'cache_dir': '', 'close_action': 'ask'}
+RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+RUN_NAME = '手机互传'
+CLOSE_TXT = {'ask': '每次询问', 'background': '最小化到托盘（后台运行）', 'exit': '退出整个程序'}
+
+
+def load_prefs():
+    d = {'cache_dir': '', 'close_action': 'ask'}
+    try:
+        with open(PREFS_FILE, encoding='utf-8') as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            if isinstance(obj.get('cache_dir'), str):
+                d['cache_dir'] = obj['cache_dir']
+            if obj.get('close_action') in CLOSE_TXT:
+                d['close_action'] = obj['close_action']
+    except (OSError, ValueError):
+        pass
+    PREFS.update(d)
+    return PREFS
+
+
+def save_prefs():
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(PREFS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(PREFS, f, ensure_ascii=False, indent=1)
+    except OSError as ex:
+        log_status('保存本地设置失败：%s' % ex)
+
+
+def cache_dir():
+    """本机缓存目录（缩略图原图缓存、分享二维码等临时文件），可在「系统设置」更换。"""
+    d = (PREFS.get('cache_dir') or '').strip()
+    if not d:
+        d = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        d = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            pass
+    return d
+
+
+def app_dir():
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def launcher_exe():
+    for p in (os.path.join(app_dir(), '手机互传.exe'),
+              r'D:\Program Files (x86)\手机互传\手机互传.exe'):
+        if os.path.isfile(p):
+            return p
+    return os.path.join(app_dir(), '手机互传.exe')
+
+
+def autostart_state():
+    """开机自启是否开启：读当前用户 Run 启动项（与启动器同一值名）。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            v, _t = winreg.QueryValueEx(k, RUN_NAME)
+        return bool(str(v).strip())
+    except Exception:
+        return False
+
+
+def autostart_set(on):
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ,
+                                  '"%s" --background' % launcher_exe())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception as ex:
+        msgbox('设置开机自启失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+        return False
+
+
+CID_LOGIN_ID, CID_LOGIN_PW, CID_LOGIN_OK, CID_LOGIN_CANCEL = 1201, 1202, 1203, 1204
+CB_ADDSTRING = 0x0143
+CB_GETCURSEL = 0x0147
+CB_SETCURSEL = 0x014E
+CBS_DROPDOWNLIST = 0x0003
+
+
+def fetch_account_names():
+    """取服务端已启用的访问账号名单（登录页「登录人选择」用，不含任何敏感信息）。"""
+    ok, obj, _ = api('GET', '/api/account_names')
+    if ok and obj.get('ok'):
+        return [str(x) for x in obj.get('names', []) if x]
+    return []
+
+
+def do_login(uname, pw):
+    """提交登录（用户名留空=管理员口令登录），成功则保存本地凭证。"""
+    JAR.clear()
+    payload = {'k': pw}
+    if uname:
+        payload['u'] = uname
+    body = urllib.parse.urlencode(payload).encode('utf-8')
+    op = urllib.request.build_opener(_NoRedirect(),
+                                     urllib.request.HTTPCookieProcessor(JAR))
+    req = urllib.request.Request(
+        STATE['base'] + '/login', data=body, method='POST',
+        headers={'Content-Type': 'application/x-www-form-urlencoded',
+                 'User-Agent': 'PhoneShare-Native/' + VER})
+    try:
+        with op.open(req, timeout=15) as resp:
+            status = resp.status
+            resp.read()
+    except urllib.error.HTTPError as e:
+        status = e.code
+        e.read()
+    except (urllib.error.URLError, OSError) as e:
+        msgbox('无法连接本地服务：%s' % e, TITLE, MB_OK | MB_ICONERROR)
+        return False
+    has_auth = any(c.name == 'psauth' for c in JAR)
+    if status in (200, 303) and has_auth:
+        for c in JAR:
+            if c.name == 'psauth':
+                save_cookie_value(c.value)
+        return True
+    return False
+
+
+def refresh_who():
+    """向后端确认当前登录身份（管理员 / 某个访问账号 / 访客），并更新侧边栏按钮。"""
+    ok, obj, _ = api('GET', '/api/whoami')
+    if ok and obj.get('ok'):
+        STATE['who'] = obj.get('name') or '管理员'
+        STATE['who_role'] = obj.get('role') or 'owner'
+        STATE['who_acc'] = bool(obj.get('is_account'))
+    update_who_button()
+    return STATE.get('who', '管理员')
+
+
+def update_who_button():
+    h = user32.GetDlgItem(STATE['hwnd'], CID_USER_BTN) if STATE.get('hwnd') else None
+    if not h:
+        return
+    user32.InvalidateRect(h, None, True)
+
+
+def login_dialog(owner, preset=None):
+    """登录对话框：先选登录人（管理员或某个访问账号），再输入对应密码。
+    返回 (用户名, 密码)，用户名留空表示管理员；取消返回 None。"""
+    names = fetch_account_names()
+    items = ['管理员（主账号）'] + ['%s（访问账号）' % n for n in names]
+    sel = 0
+    if preset and preset != '管理员' and preset in names:
+        sel = names.index(preset) + 1
+    result = {'val': None}
+    W, CW = 440, 424
+    WC = WNDCLASSEXW()
+    WC.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    WC.hInstance = kernel32.GetModuleHandleW(None)
+    WC.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+    WC.hbrBackground = CARD_BRUSH
+    WC.lpszClassName = 'PhoneShareLoginDlg_' + uuid.uuid4().hex[:8]
+
+    @WNDPROC
+    def proc(hwnd, message, wparam, lparam):
+        if message == WM_CREATE:
+            pr = make_ctrl('Static', '选择登录人，并输入对应密码：', SS_LEFT, 18, 14, CW - 36, 22, hwnd, 0)
+            if FONT:
+                user32.SendMessageW(pr, WM_SETFONT, FONT, 1)
+            lb = make_ctrl('ComboBox', '', CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                           18, 42, CW - 36, 180, hwnd, CID_LOGIN_ID)
+            for it in items:
+                user32.SendMessageW(lb, CB_ADDSTRING, 0, ctypes.c_wchar_p(it))
+            user32.SendMessageW(lb, CB_SETCURSEL, sel, 0)
+            ed = make_ctrl('Edit', '', WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+                           18, 80, CW - 36, 30, hwnd, CID_LOGIN_PW)
+            tip = make_ctrl('Static', '管理员填管理员口令；访问账号填该账号密码', SS_LEFT,
+                            18, 116, CW - 36, 20, hwnd, 0)
+            bw = 96
+            make_ctrl('Button', '登录', BS_OWNERDRAW | WS_TABSTOP,
+                      CW - 18 - bw * 2 - 10, 144, bw, 36, hwnd, CID_LOGIN_OK)
+            make_ctrl('Button', '取消', BS_OWNERDRAW | WS_TABSTOP,
+                      CW - 18 - bw, 144, bw, 36, hwnd, CID_LOGIN_CANCEL)
+            if FONT_SMALL:
+                user32.SendMessageW(lb, WM_SETFONT, FONT, 1)
+                user32.SendMessageW(tip, WM_SETFONT, FONT_SMALL, 1)
+            if FONT:
+                user32.SendMessageW(ed, WM_SETFONT, FONT, 1)
+            user32.SetFocus(ed)
+            return 0
+        if message == SP_DRAWITEM:
+            try:
+                dis = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
+                if dis.CtlType == ODT_BUTTON:
+                    draw_button(dis)
+            except Exception:
+                pass
+            return 1
+        if message == SP_CTLCOLORSTATIC:
+            gdi32.SetTextColor(wparam, COL_TXT)
+            gdi32.SetBkColor(wparam, COL_CARD)
+            return CARD_BRUSH
+        if message == WM_ERASEBKGND:
+            rc = RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
+            return 1
+        if message == WM_COMMAND:
+            cid = wparam & 0xFFFF
+            if cid == CID_LOGIN_ID and ((wparam >> 16) & 0xFFFF) == 1:
+                user32.SetFocus(user32.GetDlgItem(hwnd, CID_LOGIN_PW))
+                return 0
+            if cid == CID_LOGIN_OK:
+                idx = user32.SendMessageW(user32.GetDlgItem(hwnd, CID_LOGIN_ID), CB_GETCURSEL, 0, 0)
+                pw = get_text(hwnd, CID_LOGIN_PW)
+                if not pw:
+                    msgbox('请输入密码', TITLE, MB_OK | MB_ICONWARNING, hwnd)
+                    return 0
+                uname = '' if idx <= 0 or idx > len(names) else names[idx - 1]
+                result['val'] = (uname, pw)
+                user32.DestroyWindow(hwnd)
+                return 0
+            if cid in (CID_LOGIN_CANCEL, 2):
+                result['val'] = None
+                user32.DestroyWindow(hwnd)
+                return 0
+        if message == WM_KEYDOWN and wparam == VK_ESCAPE:
+            result['val'] = None
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_CLOSE:
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_DESTROY and STATE.get('hwnd'):
+            user32.PostMessageW(STATE['hwnd'], WM_INPUT_DONE, 0, 0)
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    WC.lpfnWndProc = proc
+    B_STYLE[CID_LOGIN_OK] = 'primary'
+    B_STYLE[CID_LOGIN_CANCEL] = 'default'
+    user32.RegisterClassExW(ctypes.byref(WC))
+    x = (user32.GetSystemMetrics(0) - W) // 2
+    y = (user32.GetSystemMetrics(1) - 240) // 2
+    hwnd = user32.CreateWindowExW(0, WC.lpszClassName, '登录手机互传',
+                                  WS_OVERLAPPEDWINDOW, x, y, W, 240, owner, None, WC.hInstance, None)
+    if owner:
+        user32.EnableWindow(owner, False)
+    user32.ShowWindow(hwnd, SW_SHOW)
+    m = MSG()
+    while True:
+        r = user32.GetMessageW(ctypes.byref(m), None, 0, 0)
+        if r <= 0 or m.message == WM_INPUT_DONE:
+            break
+        user32.TranslateMessage(ctypes.byref(m))
+        user32.DispatchMessageW(ctypes.byref(m))
+    if owner:
+        user32.EnableWindow(owner, True)
+        user32.SetForegroundWindow(owner)
+    return result['val']
+
+
 def login_flow(owner):
     while True:
-        pw = input_box(owner, '输入口令码', '请输入管理员或访客口令码：', '', password=True)
-        if pw is None:
+        res = login_dialog(owner)
+        if not res:
             return False
-        JAR.clear()
-        body = urllib.parse.urlencode({'k': pw}).encode('utf-8')
-        op = urllib.request.build_opener(_NoRedirect(),
-                                         urllib.request.HTTPCookieProcessor(JAR))
-        req = urllib.request.Request(
-            STATE['base'] + '/login', data=body, method='POST',
-            headers={'Content-Type': 'application/x-www-form-urlencoded',
-                     'User-Agent': 'PhoneShare-Native/8.8'})
-        try:
-            with op.open(req, timeout=15) as resp:
-                status = resp.status
-                resp.read()
-        except urllib.error.HTTPError as e:
-            status = e.code
-            e.read()
-        except (urllib.error.URLError, OSError) as e:
-            msgbox('无法连接本地服务：%s' % e, TITLE, MB_OK | MB_ICONERROR, owner)
-            return False
-        has_auth = any(c.name == 'psauth' for c in JAR)
-        if status in (200, 303) and has_auth:
-            for c in JAR:
-                if c.name == 'psauth':
-                    save_cookie_value(c.value)
+        uname, pw = res
+        if do_login(uname, pw):
+            refresh_who()
             return True
-        msgbox('登录失败：口令不正确或尝试次数过多', TITLE, MB_OK | MB_ICONWARNING, owner)
+        msgbox('登录失败：%s' % ('账号或密码不正确，或尝试次数过多' if uname else '口令不正确或尝试次数过多'),
+               TITLE, MB_OK | MB_ICONWARNING, owner)
         if not pw:
             return False
 
@@ -1083,11 +1341,159 @@ def check_auth(owner):
             discard=True, comment=None, comment_url=None, rest={}, rfc2109=False))
     ok, obj, _ = api('GET', '/api/settings')
     if ok and obj.get('ok'):
+        refresh_who()
         return True
     ok2, obj2, _ = api('GET', '/api/list?path=')
     if ok2 and obj2.get('ok'):
+        refresh_who()
         return True
-    return login_flow(owner)
+    if login_flow(owner):
+        return True
+    return False
+
+
+def user_menu():
+    """侧边栏登录人选择：列出管理员与各访问账号，点选后切换登录身份。"""
+    names = fetch_account_names()
+    cur = STATE.get('who') or '管理员'
+    items = []
+    for key, label in [('管理员', '管理员（主账号）')] + [(n, n + '（访问账号）') for n in names]:
+        tick = '✓ ' if key == cur else '   '
+        items.append((tick + label, lambda n=key: switch_login(n), 'normal'))
+    items.append(('sep', None, 'sep'))
+    items.append(('新建访问账号…', lambda: open_account_create(), 'normal'))
+    items.append(('管理访问账号…', lambda: switch_view('admin'), 'normal'))
+    open_popup_menu(STATE['hwnd'], items)
+
+
+def open_account_create():
+    """从登录人菜单直接新建访问账号：先切到后台设置再弹出新建框。"""
+    switch_view('admin')
+    admin_account_add()
+
+
+def switch_login(name):
+    """切换到另一个登录身份：打开登录框（预选身份），成功后按新身份刷新当前视图。"""
+    res = login_dialog(STATE['hwnd'], preset=name)
+    if not res:
+        return
+    uname, pw = res
+    if do_login(uname, pw):
+        refresh_who()
+        log_status('登录身份已切换为：%s' % (STATE.get('who') or '管理员'))
+        switch_view(STATE['view'])
+    else:
+        msgbox('切换登录身份失败：账号或密码不正确', TITLE, MB_OK | MB_ICONWARNING)
+
+
+def close_dialog(owner):
+    """关闭主窗口时的三选一：返回 'background' / 'exit' / None（取消）。"""
+    result = {'act': None}
+    W, CW = 500, 484
+    hgt = 286
+    WC = WNDCLASSEXW()
+    WC.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    WC.hInstance = kernel32.GetModuleHandleW(None)
+    WC.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+    WC.hbrBackground = CARD_BRUSH
+    WC.lpszClassName = 'PhoneShareCloseDlg_' + uuid.uuid4().hex[:8]
+    B_STYLE[1301] = 'primary'
+    B_STYLE[1302] = 'danger'
+    B_STYLE[1303] = 'default'
+
+    @WNDPROC
+    def proc(hwnd, message, wparam, lparam):
+        if message == WM_CREATE:
+            tx = ('要让手机互传继续在后台工作，还是彻底退出？\r\n\r\n'
+                  '· 最小化到托盘：窗口隐藏，托盘与共享服务继续工作；双击桌面图标可再次打开\r\n'
+                  '· 退出整个程序：关闭窗口并结束托盘，共享服务一并停止')
+            pr = make_ctrl('Static', tx, SS_LEFT, 18, 16, CW - 36, 120, hwnd, 0)
+            if FONT:
+                user32.SendMessageW(pr, WM_SETFONT, FONT, 1)
+            bw, gap = 148, 10
+            x0 = (CW - (bw * 2 + gap + 88)) // 2
+            make_ctrl('Button', '最小化到托盘', BS_OWNERDRAW | WS_TABSTOP, x0, 190, bw, 38, hwnd, 1301)
+            make_ctrl('Button', '退出整个程序', BS_OWNERDRAW | WS_TABSTOP, x0 + bw + gap, 190, bw, 38, hwnd, 1302)
+            make_ctrl('Button', '取消', BS_OWNERDRAW | WS_TABSTOP, x0 + bw * 2 + gap * 2, 190, 88, 38, hwnd, 1303)
+            return 0
+        if message == SP_DRAWITEM:
+            try:
+                dis = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
+                if dis.CtlType == ODT_BUTTON:
+                    draw_button(dis)
+            except Exception:
+                pass
+            return 1
+        if message == SP_CTLCOLORSTATIC:
+            gdi32.SetTextColor(wparam, COL_TXT)
+            gdi32.SetBkColor(wparam, COL_CARD)
+            return CARD_BRUSH
+        if message == WM_ERASEBKGND:
+            rc = RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
+            return 1
+        if message == WM_COMMAND:
+            cid = wparam & 0xFFFF
+            if cid in (1301, 1302):
+                result['act'] = 'background' if cid == 1301 else 'exit'
+                user32.DestroyWindow(hwnd)
+                return 0
+            if cid in (1303, 2):
+                result['act'] = None
+                user32.DestroyWindow(hwnd)
+                return 0
+        if message == WM_KEYDOWN and wparam == VK_ESCAPE:
+            result['act'] = None
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_CLOSE:
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_DESTROY and STATE.get('hwnd'):
+            user32.PostMessageW(STATE['hwnd'], WM_INPUT_DONE, 0, 0)
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    WC.lpfnWndProc = proc
+    user32.RegisterClassExW(ctypes.byref(WC))
+    x = (user32.GetSystemMetrics(0) - W) // 2
+    y = (user32.GetSystemMetrics(1) - hgt) // 2
+    hwnd = user32.CreateWindowExW(0, WC.lpszClassName, '关闭手机互传',
+                                  WS_OVERLAPPEDWINDOW, x, y, W, hgt, owner, None, WC.hInstance, None)
+    if owner:
+        user32.EnableWindow(owner, False)
+    user32.ShowWindow(hwnd, SW_SHOW)
+    m = MSG()
+    while True:
+        r = user32.GetMessageW(ctypes.byref(m), None, 0, 0)
+        if r <= 0 or m.message == WM_INPUT_DONE:
+            break
+        user32.TranslateMessage(ctypes.byref(m))
+        user32.DispatchMessageW(ctypes.byref(m))
+    if owner:
+        user32.EnableWindow(owner, True)
+        user32.SetForegroundWindow(owner)
+    return result['act']
+
+
+def handle_close(hwnd):
+    """主窗口关闭按钮：按偏好（每次询问/后台运行/退出程序）处理。"""
+    act = PREFS.get('close_action') or 'ask'
+    if act == 'ask':
+        act = close_dialog(hwnd)
+        if not act:
+            return
+    if act == 'background':
+        user32.ShowWindow(hwnd, SW_HIDE)
+        log_status('已最小化到托盘后台运行')
+        return
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(QUIT_FILE, 'w', encoding='utf-8') as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+    user32.DestroyWindow(hwnd)
 
 
 # ---------- 通用输入窗口 ----------
@@ -1428,7 +1834,7 @@ def grid_prefetch_thumbs(hwnd, entries, gen):
                     return
                 if not ok or not isinstance(body, (bytes, bytearray)) or not body:
                     continue
-            tmpdir = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+            tmpdir = cache_dir()
             try:
                 os.makedirs(tmpdir, exist_ok=True)
                 tmp = os.path.join(tmpdir, 'gt_%d_%d_%d.bin' % (os.getpid(), gen, len(GRID['files'])))
@@ -2111,7 +2517,7 @@ def do_download(open_with=False):
         name, body = fetch_pack([e.get('path') or name])
         if name is None:
             return
-        preview = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+        preview = cache_dir()
         os.makedirs(preview, exist_ok=True)
         local = os.path.join(preview, name)
         try:
@@ -2337,7 +2743,7 @@ def viewer_show(idx):
     if not gdip_start():
         msgbox('图片显示组件初始化失败', TITLE, MB_OK | MB_ICONERROR, owner)
         return
-    tmpdir = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+    tmpdir = cache_dir()
     os.makedirs(tmpdir, exist_ok=True)
     ext = os.path.splitext(name)[1].lower() or '.img'
     tmp = os.path.join(tmpdir, 'view_%d_%d%s' % (os.getpid(), idx, ext))
@@ -2616,7 +3022,7 @@ def share_refresh_qr(quiet=False):
             show_error('二维码生成失败', {'error': '请确认已安装 segno 组件'})
         log_status('二维码生成失败（缺少 segno 组件）')
         return False
-    tmpdir = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+    tmpdir = cache_dir()
     os.makedirs(tmpdir, exist_ok=True)
     tmp = os.path.join(tmpdir, 'share_qr_%d.png' % os.getpid())
     try:
@@ -3221,17 +3627,156 @@ def about_home():
 
 
 # ---------- 后台设置视图 ----------
+# ---------- 系统设置视图（软件级设置，侧边栏齿轮进入） ----------
+def load_system():
+    prefs = load_prefs()
+    owner = STATE.get('who_role', 'owner') == 'owner'
+    ok, obj, _ = api('GET', '/api/root_info')
+    share_root = ''
+    if ok and obj.get('ok'):
+        share_root = obj.get('path', '')
+        STATE['share_root'] = share_root
+    ok2, sh, _ = api('GET', '/api/share_info')
+    port = str(sh.get('port', '?')) if ok2 and sh.get('ok') else '?'
+    public = (sh.get('public') or '未开启') if ok2 and sh.get('ok') else '未开启'
+    auto_on = autostart_state()
+    ca = prefs.get('close_action') or 'ask'
+    cache = cache_dir()
+    rows = [
+        {'key': 'autostart', 'title': '开机自启', 'body': '已开启' if auto_on else '已关闭',
+         'desc': '开机后自动在托盘后台运行，不弹窗（写入当前用户启动项）',
+         'avatar': icon_av('gear'),
+         'actions': [('关闭自启' if auto_on else '开启自启',
+                      'danger' if auto_on else 'primary', 'autostart')]},
+        {'key': 'close', 'title': '关闭主窗口时', 'body': '当前：' + CLOSE_TXT.get(ca, '每次询问'),
+         'desc': '点右上角关闭按钮（×）时的处理方式',
+         'avatar': icon_av('lock'),
+         'actions': [('每次询问', 'primary' if ca == 'ask' else 'default', 'close_ask'),
+                     ('后台运行', 'primary' if ca == 'background' else 'default', 'close_bg'),
+                     ('退出程序', 'primary' if ca == 'exit' else 'default', 'close_exit')]},
+        {'key': 'cache', 'title': '缓存位置', 'body': cache,
+         'desc': '图片缩略图与分享二维码等临时文件存放目录，可改到空间更大的磁盘',
+         'avatar': icon_av('image'),
+         'actions': [('更改目录', 'primary', 'cache_dir'), ('打开', 'default', 'cache_open'),
+                     ('清理', 'default', 'cache_clean')]},
+        {'key': 'share', 'title': '共享文件夹',
+         'body': share_root or ('仅管理员可查看与修改' if not owner else '读取失败，请点右上角刷新'),
+         'desc': '手机和网页端看到的文件都来自这个文件夹；更改后立即生效并记住',
+         'avatar': icon_av('folder'),
+         'actions': ([('更改目录', 'primary', 'share_dir'), ('打开', 'default', 'share_open')]
+                     if owner else [])},
+        {'key': 'thumb', 'title': '缩略图缓存', 'body': '清理服务端已生成的缩略图缓存',
+         'desc': '清理后图片首次显示会重新生成缩略图',
+         'avatar': icon_av('image'),
+         'actions': ([('清理缓存', 'default', 'cache_clear_srv')] if owner else [])},
+        {'key': 'diag', 'title': '本机环境', 'body': '一键检测并修复运行环境',
+         'desc': '调用本机的「一键检测修复」脚本',
+         'avatar': icon_av('gear'), 'actions': [('一键检测修复', 'primary', 'diag')]},
+        {'key': 'port', 'title': '本机端口', 'body': port, 'avatar': icon_av('chip'),
+         'desc': '桌面端、网页端、手机端共用此端口', 'actions': []},
+        {'key': 'public', 'title': '公网地址', 'body': public, 'avatar': icon_av('globe'),
+         'desc': '由桌面上的「启动公网访问」提供', 'actions': []},
+    ]
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_SYS_INFO), rows, on_action=system_row_action)
+    log_status('系统设置已刷新')
+
+
+def system_row_action(row, key):
+    if key == 'autostart':
+        on = not autostart_state()
+        if autostart_set(on):
+            log_status('开机自启已%s' % ('开启' if on else '关闭'))
+            load_system()
+    elif key in ('close_ask', 'close_bg', 'close_exit'):
+        val = {'close_ask': 'ask', 'close_bg': 'background', 'close_exit': 'exit'}[key]
+        PREFS['close_action'] = val
+        save_prefs()
+        log_status('关闭主窗口的行为已设为：%s' % CLOSE_TXT[val])
+        load_system()
+    elif key == 'cache_dir':
+        folder = pick_dir(STATE['hwnd'], '选择缓存目录')
+        if not folder:
+            return
+        PREFS['cache_dir'] = folder
+        save_prefs()
+        if STATE.get('grid'):
+            grid_free_assets()
+            grid_reset()
+        share_refresh_qr(quiet=True)
+        log_status('缓存目录已切换到：%s' % cache_dir())
+        load_system()
+    elif key == 'cache_open':
+        try:
+            os.startfile(cache_dir())
+        except OSError as ex:
+            msgbox('打开缓存目录失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+    elif key == 'cache_clean':
+        d = cache_dir()
+        n = 0
+        try:
+            for fn in os.listdir(d):
+                p = os.path.join(d, fn)
+                if os.path.isfile(p):
+                    try:
+                        os.remove(p)
+                        n += 1
+                    except OSError:
+                        pass
+        except OSError as ex:
+            msgbox('清理缓存失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+            return
+        if STATE.get('grid'):
+            GRID['files'].clear()
+            GRID['bmps'].clear()
+        log_status('已清理缓存文件 %d 个' % n)
+        load_system()
+    elif key == 'share_dir':
+        folder = pick_dir(STATE['hwnd'], '选择共享文件夹')
+        if not folder:
+            return
+        ok, obj, _ = post('/api/root_set', path=folder)
+        if not ok or not obj.get('ok'):
+            show_error('切换共享文件夹失败', obj)
+            return
+        STATE['share_root'] = obj.get('path', folder)
+        STATE['cur'] = ''
+        log_status('共享文件夹已切换到：%s' % STATE['share_root'])
+        load_system()
+    elif key == 'share_open':
+        d = STATE.get('share_root') or ''
+        if d and os.path.isdir(d):
+            try:
+                os.startfile(d)
+            except OSError as ex:
+                msgbox('打开共享文件夹失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+        else:
+            msgbox('共享文件夹路径不可用，请点右上角刷新后再试', TITLE, MB_OK | MB_ICONWARNING)
+    elif key == 'cache_clear_srv':
+        admin_clear_cache()
+    elif key == 'diag':
+        admin_diag()
+
+
 def load_admin():
     ok, st, _ = api('GET', '/api/settings')
     ok2, sh, _ = api('GET', '/api/share_info')
     ok3, dl, _ = api('GET', '/api/dev_list')
+    if not ok and isinstance(st, dict) and '只有管理员' in str(st.get('error', '')):
+        rows = [{'key': 'deny', 'title': '需要管理员身份',
+                 'body': '当前登录身份为「%s」' % (STATE.get('who') or '访客'),
+                 'desc': '访问账号与访客只能浏览公开文件与上传，不能管理后台；可在左下角「登录人」切换回管理员',
+                 'avatar': icon_av('lock'), 'actions': []}]
+        cl_set(user32.GetDlgItem(STATE['hwnd'], CID_M_INFO), rows)
+        log_status('后台设置需要管理员身份')
+        return
     has_token = bool(ok and st.get('ok') and st.get('has_token'))
     has_guest = bool(ok and st.get('ok') and st.get('has_guest'))
     maxfails = st.get('maxfails', '?') if ok and st.get('ok') else '?'
     locksec = st.get('locksec', '?') if ok and st.get('ok') else '?'
     strict = bool(ok3 and dl.get('ok') and dl.get('strict'))
-    port = sh.get('port', '?') if ok2 and sh.get('ok') else '?'
-    public = (sh.get('public') or '未开启') if ok2 and sh.get('ok') else '?'
+    ok4, acc, _ = api('GET', '/api/accounts')
+    accounts = list(acc.get('items', [])) if ok4 and acc.get('ok') else []
+    STATE['accounts'] = accounts
     rows = [
         {'key': 'pw', 'title': '管理员口令', 'body': '已设置' if has_token else '未设置',
          'desc': '进入桌面版与后台管理需要验证；修改前需输入当前口令',
@@ -3241,27 +3786,35 @@ def load_admin():
          'avatar': icon_av('user'), 'actions': [('修改口令', 'default', 'guest')]},
         {'key': 'bancfg', 'title': '安全策略',
          'body': '连续输错 %s 次后封禁 %s 秒' % (maxfails, locksec),
-         'desc': '按 IP 限制口令的连续错误尝试',
+         'desc': '按 IP 限制口令与账号密码的连续错误尝试',
          'avatar': icon_av('shield'), 'actions': [('修改策略', 'default', 'bancfg')]},
         {'key': 'strict', 'title': '设备严格模式', 'body': '已开启' if strict else '已关闭',
          'desc': '开启后新设备需要管理员允许才能访问',
          'avatar': icon_av('device'), 'actions': [('查看状态', 'default', 'strict')]},
         {'key': 'lock', 'title': '私人空间', 'body': '可立即上锁，或凭管理员口令解锁',
-         'desc': '上锁后进入私人空间需要重新输入口令',
+         'desc': '上锁后进入私人空间需要重新输入管理员口令',
          'avatar': icon_av('lock'),
          'actions': [('锁定', 'default', 'lock'), ('解锁', 'primary', 'unlock')]},
-        {'key': 'cache', 'title': '缩略图缓存', 'body': '清理本机缩略图缓存目录',
-         'desc': '清理后图片首次显示会重新生成缩略图',
-         'avatar': icon_av('image'), 'actions': [('清理缓存', 'default', 'cache')]},
-        {'key': 'diag', 'title': '本机环境', 'body': '一键检测并修复运行环境',
-         'desc': '调用本机的「一键检测修复」脚本',
-         'avatar': icon_av('gear'),
-         'actions': [('一键检测修复', 'primary', 'diag')]},
-        {'key': 'port', 'title': '本机端口', 'body': str(port), 'avatar': icon_av('chip'),
-         'desc': '桌面端、网页端、手机端共用此端口', 'actions': []},
-        {'key': 'public', 'title': '公网地址', 'body': public,
-         'desc': '由桌面上的「启动公网访问」提供', 'avatar': icon_av('globe'), 'actions': []},
+        {'key': 'acc_new', 'title': '访问账号（给指定的人）',
+         'body': ('已创建 %d 个账号' % len(accounts)) if accounts else '还没有创建访问账号',
+         'desc': '为指定的人创建专属账号密码；对方打开分享网址后选择账号并输入密码即可访问（访客权限：浏览公开文件与访客上传，不能进后台）',
+         'avatar': icon_av('user'), 'actions': [('新建账号', 'primary', 'acc_add')]},
     ]
+    for a in accounts:
+        aid = a.get('id', '')
+        last = a.get('last') or 0
+        created = a.get('created') or 0
+        rows.append({
+            'key': 'acc:' + aid, 'title': a.get('name', ''),
+            'body': ('备注：' + a.get('note', '')) if a.get('note') else '未填备注',
+            'desc': '创建 %s · 最近登录 %s · %s' % (
+                date_short(created) or '-', fmt_time(last) if last else '从未登录',
+                '已启用' if a.get('enabled', True) else '已停用'),
+            'avatar': {'text': (a.get('name', '') or '?')[:1], 'color': chat_color(a.get('name', ''))},
+            'actions': [('改密码', 'default', 'acc_pw:' + aid),
+                        ('停用' if a.get('enabled', True) else '启用', 'default', 'acc_toggle:' + aid),
+                        ('删除', 'danger', 'acc_del:' + aid)],
+        })
     cl_set(user32.GetDlgItem(STATE['hwnd'], CID_M_INFO), rows, on_action=admin_row_action)
     log_status('后台设置已刷新')
 
@@ -3279,10 +3832,83 @@ def admin_row_action(row, key):
         admin_lock()
     elif key == 'unlock':
         admin_unlock()
-    elif key == 'cache':
-        admin_clear_cache()
-    elif key == 'diag':
-        admin_diag()
+    elif key == 'acc_add':
+        admin_account_add()
+    elif key.startswith('acc_pw:'):
+        admin_account_set_pw(key.split(':', 1)[1])
+    elif key.startswith('acc_toggle:'):
+        admin_account_toggle(key.split(':', 1)[1])
+    elif key.startswith('acc_del:'):
+        admin_account_del(key.split(':', 1)[1])
+
+
+def admin_account_add():
+    name = input_box(STATE['hwnd'], '新建访问账号', '给这个人起一个登录账号名（2-20 个字符，不能含空格）：')
+    if not name:
+        return
+    pw = input_box(STATE['hwnd'], '新建访问账号', '为「%s」设置登录密码（至少 6 位）：' % name, '', password=True)
+    if not pw:
+        return
+    note = input_box(STATE['hwnd'], '新建访问账号', '备注（给谁用，可留空）：')
+    ok, obj, _ = post('/api/account_add', **{'name': name.strip(), 'pass': pw.strip(), 'note': (note or '').strip()})
+    if not ok or not obj.get('ok'):
+        show_error('新建访问账号失败', obj)
+        return
+    url = STATE.get('share_public') or STATE.get('share_lan') or STATE['base']
+    msgbox('访问账号已创建：%s\r\n\r\n把网址 %s 和账号密码一起发给对方；'
+           '对方打开后在登录页选择该账号并输入密码即可进入（访客权限）。\r\n\r\n'
+           '账号或密码忘记时，可随时在这里改密码或删除账号。' % (name.strip(), url),
+           TITLE, MB_OK | MB_ICONINFORMATION)
+    load_admin()
+
+
+def admin_account_set_pw(aid):
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_admin()
+        return
+    pw = input_box(STATE['hwnd'], '重置账号密码',
+                   '为账号「%s」设置新密码（至少 6 位；改后旧密码与已登录设备立即失效）：' % acc.get('name', ''),
+                   '', password=True)
+    if not pw:
+        return
+    ok, obj, _ = post('/api/account_set', id=aid, **{'pass': pw.strip()})
+    if not ok or not obj.get('ok'):
+        show_error('修改密码失败', obj)
+        return
+    log_status('账号「%s」密码已更新' % acc.get('name', ''))
+    load_admin()
+
+
+def admin_account_toggle(aid):
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_admin()
+        return
+    new_val = 0 if acc.get('enabled', True) else 1
+    ok, obj, _ = post('/api/account_set', id=aid, enabled=new_val)
+    if not ok or not obj.get('ok'):
+        show_error('操作失败', obj)
+        return
+    log_status('账号「%s」已%s' % (acc.get('name', ''), '启用' if new_val else '停用'))
+    load_admin()
+
+
+def admin_account_del(aid):
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_admin()
+        return
+    ans = input_box(STATE['hwnd'], '删除访问账号',
+                    '删除后该账号立即无法登录。请手打「删除」两个字确认：\r\n%s' % acc.get('name', ''))
+    if ans != '删除':
+        return
+    ok, obj, _ = post('/api/account_del', id=aid)
+    if not ok or not obj.get('ok'):
+        show_error('删除账号失败', obj)
+        return
+    log_status('账号「%s」已删除' % acc.get('name', ''))
+    load_admin()
 
 
 def admin_change_pw(field):
@@ -3413,6 +4039,12 @@ def paint_chrome(hdc, cw, ch):
     user32.DrawTextW(hdc, '桌面版 v' + VER, -1, ctypes.byref(RECT(57, 42, sb[2] - 6, 62)),
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
     gdi32.SelectObject(hdc, of)
+    pen2 = gdi32.CreatePen(0, 1, COL_LINE)
+    old2 = gdi32.SelectObject(hdc, pen2)
+    gdi32.MoveToEx(hdc, 12, sb[3] - 104, None)
+    gdi32.LineTo(hdc, sb[2] - 12, sb[3] - 104)
+    gdi32.SelectObject(hdc, old2)
+    gdi32.DeleteObject(pen2)
     for key in ('toolbar', 'content'):
         l, t, rr, b = cards[key]
         if rr > l + 8 and b > t + 8:
@@ -3440,7 +4072,9 @@ def draw_button(dis):
         align = DT_LEFT
     else:
         style = B_STYLE.get(cid, 'default')
-        if style == 'primary':
+        if cid == CID_SYS_GEAR and STATE.get('view') == 'system':
+            fill, border, tcol, font = COL_ACCENT2, COL_ACCENT, COL_ACCENT, FONT_BOLD
+        elif style == 'primary':
             fill = COL_ACCENT_DK if pressed else COL_ACCENT
             border = fill
             tcol = COL_CARD
@@ -3458,6 +4092,26 @@ def draw_button(dis):
         br = gdi32.CreateSolidBrush(COL_ACCENT)
         _fill_rect(hdc, r.left + 1, r.top + 9, r.left + 4, r.bottom - 9, br)
         gdi32.DeleteObject(br)
+    if cid == CID_SYS_GEAR:
+        gpg = gp_open(hdc)
+        if gpg:
+            draw_glyph(gpg, 'gear',
+                       COL_ACCENT if (STATE.get('view') == 'system' or pressed) else COL_SUB,
+                       (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0)
+            gdiplus.GdipDeleteGraphics(gpg)
+        return
+    if cid == CID_USER_BTN:
+        nm = STATE.get('who') or '管理员'
+        draw_avatar(hdc, {'text': nm[:1], 'color': COL_ACCENT if STATE.get('who_role') == 'owner' else COL_OK},
+                    r.left + 8, r.top + max(0, (r.bottom - r.top - 24) // 2), 24)
+        gdi32.SetBkMode(hdc, TRANSPARENT)
+        gdi32.SetTextColor(hdc, tcol)
+        ofu = gdi32.SelectObject(hdc, FONT)
+        tr = RECT(r.left + 38, r.top, r.right - 2, r.bottom)
+        user32.DrawTextW(hdc, nm + ' ▾', -1, ctypes.byref(tr),
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        gdi32.SelectObject(hdc, ofu)
+        return
     gdi32.SetBkMode(hdc, TRANSPARENT)
     gdi32.SetTextColor(hdc, tcol)
     oldf = gdi32.SelectObject(hdc, font)
@@ -4183,6 +4837,10 @@ def create_views(hwnd):
         h = btn(hwnd, text, cid, 'nav')
         STATE['nav'].append((cid, h, text))
 
+    # 侧边栏底部常驻：登录人选择（左） + 系统设置齿轮（右）
+    btn(hwnd, '管理员', CID_USER_BTN, 'chrome')
+    btn(hwnd, '', CID_SYS_GEAR, 'chrome')
+
     # 文件视图：顶部工具栏只放全局动作；选中项相关动作由 update_file_toolbar 按需显示
     for text, cid, style in [
             ('上传', CID_UPLOAD, 'primary'), ('新建文件夹', CID_MKDIR, 'default'),
@@ -4264,6 +4922,13 @@ def create_views(hwnd):
     btn(hwnd, '刷新', CID_M_REFRESH, 'admin')
     cl_make(hwnd, CID_M_INFO, 'admin')
 
+    # 系统设置视图（齿轮进入）：软件级设置
+    h = label(hwnd, '系统设置', 'system', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    btn(hwnd, '刷新', CID_SYS_REFRESH, 'system')
+    cl_make(hwnd, CID_SYS_INFO, 'system')
+
     # 公共状态栏
     st = make_ctrl('Static', '准备就绪', SS_LEFT, 10, 600, 1200, 24, hwnd, CID_STATUS)
     if FONT_SMALL:
@@ -4281,6 +4946,7 @@ HEADER_BTNS = {
     'share': [CID_S_REFRESH],
     'notice': [CID_N_SEEN, CID_N_REFRESH],
     'admin': [CID_M_REFRESH],
+    'system': [CID_SYS_REFRESH],
     'chat': [CID_C_GRPRENAME, CID_C_MEMADD, CID_C_GRPDEL, CID_C_CLEAR],
 }
 
@@ -4297,6 +4963,12 @@ def relayout(hwnd):
     for cid, h, text in STATE['nav']:
         user32.MoveWindow(h, 10, ny, SB_W - 20, 40, True)
         ny += 44
+    ub = user32.GetDlgItem(hwnd, CID_USER_BTN)
+    if ub:
+        user32.MoveWindow(ub, 10, ch - 92, SB_W - 56, 40, True)
+    gbf = user32.GetDlgItem(hwnd, CID_SYS_GEAR)
+    if gbf:
+        user32.MoveWindow(gbf, SB_W - 46, ch - 90, 36, 36, True)
     view = STATE['view']
     header_cids = HEADER_BTNS.get(view, [])
     # 顶部工具栏：排列当前视图可见按钮，超宽自动换行（头部按钮与布局特例除外）
@@ -4407,6 +5079,11 @@ def relayout(hwnd):
                 user32.MoveWindow(h, left, head_y, max(80, hx - left - 10), 32, True)
             elif cid == CID_M_INFO:
                 user32.MoveWindow(h, left, body_top, inner, max(80, body_bottom - body_top), True)
+        elif view == 'system':
+            if cls == 'Static' and cid == 0:
+                user32.MoveWindow(h, left, head_y, max(80, hx - left - 10), 32, True)
+            elif cid == CID_SYS_INFO:
+                user32.MoveWindow(h, left, body_top, inner, max(80, body_bottom - body_top), True)
         elif view == 'chat':
             x2 = left + CONV_W + 16
             w2 = max(220, cbox[2] - 20 - x2)
@@ -4456,13 +5133,16 @@ def switch_view(view, load=True):
     STATE['view'] = view
     STATE['active'] = view
     for name, hs in STATE['reg'].items():
-        if name == 'nav':
+        if name in ('nav', 'chrome'):
             continue
         for h in hs:
             user32.ShowWindow(h, SW_SHOW if name == view else SW_HIDE)
     for cid, h, text in STATE['nav']:
         set_text(h, text)
         user32.InvalidateRect(h, None, True)
+    gb = user32.GetDlgItem(STATE['hwnd'], CID_SYS_GEAR) if STATE.get('hwnd') else None
+    if gb:
+        user32.InvalidateRect(gb, None, True)
     if view == 'files':
         update_file_toolbar()
     relayout(STATE['hwnd'])
@@ -4471,7 +5151,8 @@ def switch_view(view, load=True):
         return
     loader = {'files': lambda: load_dir(STATE['cur']),
               'share': load_share, 'notice': load_notice, 'chat': load_chat,
-              'devices': load_devices, 'about': load_about, 'admin': load_admin}.get(view)
+              'devices': load_devices, 'about': load_about, 'admin': load_admin,
+              'system': load_system}.get(view)
     if loader:
         try:
             loader()
@@ -4579,6 +5260,8 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_M_BANCFG: admin_bancfg, CID_M_LOCK: admin_lock,
             CID_M_UNLOCK: admin_unlock, CID_M_CACHE: admin_clear_cache,
             CID_M_DIAG: admin_diag, CID_M_REFRESH: load_admin,
+            CID_USER_BTN: user_menu, CID_SYS_GEAR: lambda: switch_view('system'),
+            CID_SYS_REFRESH: load_system,
         }
         if cid == CID_C_SCOPE and code == 1:
             chat_scope_changed()
@@ -4622,7 +5305,11 @@ def main_proc(hwnd, message, wparam, lparam):
         return 0
 
     if message == WM_CLOSE:
-        user32.DestroyWindow(hwnd)
+        try:
+            handle_close(hwnd)
+        except Exception as ex:
+            log_status('关闭处理出错：%s' % ex)
+            user32.DestroyWindow(hwnd)
         return 0
 
     if message == WM_DESTROY:
@@ -4640,6 +5327,7 @@ def main():
         user32.SetForegroundWindow(old)
         return 0
     STATE['devid'] = load_devid()
+    load_prefs()
     detect_base(sys.argv)
     wc = WNDCLASSEXW()
     wc.cbSize = ctypes.sizeof(WNDCLASSEXW)

@@ -18,7 +18,7 @@ import ctypes
 from ctypes import wintypes
 
 APP = '手机互传'
-VER = '9.1'
+VER = '10.0'
 CFG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 CFG_FILE = os.path.join(CFG_DIR, 'desktop.json')
 SERVICE_EXE = 'pstool-service.exe'
@@ -525,9 +525,11 @@ def local_service_healthy(port=8080):
         return False
 
 
-def watch_open_request(url):
-    """托盘常驻时监听「再开一个窗口」的请求：只让已有窗口显示出来。"""
+def watch_open_request(url, on_quit=None):
+    """托盘常驻时监听「再开一个窗口」的请求：只让已有窗口显示出来；
+       同时监听主窗口的「退出整个程序」请求（.quit_request），收到后结束托盘。"""
     mark = os.path.join(CFG_DIR, '.open_request')
+    quit_mark = os.path.join(CFG_DIR, '.quit_request')
     # 启动时把已存在的请求记为“已处理”，避免把上次残留的请求当成新请求。
     # 否则主流程刚开完窗口，这里又处理同一请求，会弹出第二个窗口。
     last = ''
@@ -540,6 +542,13 @@ def watch_open_request(url):
     while True:
         time.sleep(0.7)
         try:
+            if on_quit and os.path.isfile(quit_mark):
+                try:
+                    os.remove(quit_mark)
+                except OSError:
+                    pass
+                on_quit()
+                return
             if not os.path.isfile(mark):
                 continue
             with open(mark, encoding='utf-8') as f:
@@ -746,7 +755,8 @@ def main():
                 os._exit(0)
             # 复用已有 8080 服务时同样必须监听 .open_request：
             # 否则托盘常驻期间双击桌面图标写入的开窗请求无人处理，界面不会弹出。
-            threading.Thread(target=watch_open_request, args=(url,), daemon=True).start()
+            threading.Thread(target=watch_open_request, args=(url,), daemon=True,
+                             kwargs={'on_quit': lambda: quit_shared(None)}).start()
             icon = tray_icon(lambda: open_native_app(url), open_shared_folder, quit_shared)
             notify_stop = threading.Event()
             _notify_cfg = shared or os.path.join(CFG_DIR, '后台设置.txt')
@@ -807,7 +817,8 @@ def main():
     holder = [proc, port]
     threading.Thread(target=guard_service, args=(holder, service, share, env, stopping),
                      daemon=True).start()
-    threading.Thread(target=watch_open_request, args=(url,), daemon=True).start()
+    threading.Thread(target=watch_open_request, args=(url,), daemon=True,
+                     kwargs={'on_quit': lambda: quit_app(None)}).start()
 
     def quit_app(icon=None, item=None):
         release_launcher_lock()

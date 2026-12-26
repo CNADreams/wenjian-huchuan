@@ -317,6 +317,57 @@ PUBADDR_FILE = os.path.join(BASE, '公网地址.txt')
 PUBLIC_PORT = 8443
 AUTH_FILE = SETTINGS_FILE if os.path.isfile(SETTINGS_FILE) else os.path.join(BASE, 'auth.txt')
 
+# ---------- 访问账号（主账号给指定的人创建的专属账号密码，访客权限） ----------
+ACCOUNTS_FILE = os.path.join(BASE, '访问账号.json')
+
+
+def accounts_load():
+    try:
+        with open(ACCOUNTS_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [a for a in data if isinstance(a, dict) and a.get('name') and a.get('hash')]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def accounts_save(lst):
+    try:
+        backup_cfg(ACCOUNTS_FILE)
+    except Exception:
+        pass
+    tmp = ACCOUNTS_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(lst, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, ACCOUNTS_FILE)
+
+
+def account_hash(salt, pw):
+    return hashlib.sha256(('%s|%s' % (salt, pw)).encode('utf-8')).hexdigest()
+
+
+def account_secret(acc):
+    """Cookie 凭证的签名材料：改密、禁用或删除后旧凭证自动失效"""
+    return 'acc:%s:%s' % (acc.get('id', ''), acc.get('hash', ''))
+
+
+def accounts_find_by_name(name):
+    for a in accounts_load():
+        if a.get('name') == name:
+            return a
+    return None
+
+
+def accounts_find_by_secret(secret):
+    if not secret or not secret.startswith('acc:'):
+        return None
+    for a in accounts_load():
+        if a.get('enabled', True) and hmac.compare_digest(account_secret(a), secret):
+            return a
+    return None
+
+
 
 def settings_path():
     """口令配置的真实来源。
@@ -1572,7 +1623,8 @@ background:color-mix(in srgb,var(--danger) 10%,transparent);border-radius:10px;p
   <h1>手机 ↔ 电脑 文件 {edition}</h1>
   <p>{hint}</p>
   <form method="post" action="/login">
-    <input name="k" type="password" placeholder="口令码" autofocus autocomplete="current-password">
+    <input name="u" type="text" placeholder="账号（没分配账号请留空）" autocomplete="username" style="margin-bottom:10px">
+    <input name="k" type="password" placeholder="口令码 / 账号密码" autofocus autocomplete="current-password">
     <button>进入</button>
   </form>
   {msg}
@@ -4977,6 +5029,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return token
         if guest and member_matches(cred, guest):
             return guest
+        for acc in accounts_load():
+            if acc.get('enabled', True) and member_matches(cred, account_secret(acc)):
+                return account_secret(acc)
         return ''
 
     def refuse(self, remain, is_page):
@@ -5105,14 +5160,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.device_gate(ip, is_page)
         got = self.given_token()
         role = ''
+        secret = ''
+        acc_name = ''
         if got:
             if token and eq(got, token):
-                role = 'owner'
+                role, secret = 'owner', token
             elif guest and eq(got, guest):
-                role = 'guest'
+                role, secret = 'guest', guest
+            elif got.startswith('acc:'):
+                acc = accounts_find_by_secret(got)
+                if acc:
+                    role, secret, acc_name = 'guest', got, acc.get('name', '')
         if role:
             FAILS.clear(ip)
             self.role = role
+            self._session_secret = secret
+            self.account_name = acc_name
             if is_page:
                 # 已验明身份，页面响应顺带签发登录凭证（设备待授权页也带上，批准后刷新即可进入）
                 self.extra_cookie = self.set_cookie_header()
@@ -5247,15 +5310,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def set_cookie_header(self):
         """给当前已验明的身份签发登录凭证。
            v6.13 修复：以前这里不分身份一律写管理员口令，访客的浏览器里因此存着管理员口令，
-           换个标签页再访问就成了管理员。现在按各自的身份签发，且 Cookie 里不含口令。"""
-        token, _, _ = load_auth()
-        guest = load_guest()
-        role = getattr(self, 'role', 'owner')
-        pw = token if role == 'owner' else (guest if role == 'guest' else '')
-        if not pw:
+           换个标签页再访问就成了管理员。现在按各自的身份签发，且 Cookie 里不含口令。
+           v10 起：访问账号用自己的账号材料签名，改密或删除后旧凭证失效。"""
+        secret = getattr(self, '_session_secret', '')
+        if not secret:
+            token, _, _ = load_auth()
+            guest = load_guest()
+            role = getattr(self, 'role', 'owner')
+            secret = token if role == 'owner' else (guest if role == 'guest' else '')
+        if not secret:
             return {}
         return {'Set-Cookie': '%s=%s; Path=/; Max-Age=%d; SameSite=Lax; HttpOnly'
-                % (COOKIE, urllib.parse.quote(make_member(pw)), 30 * 86400)}
+                % (COOKIE, urllib.parse.quote(make_member(secret)), 30 * 86400)}
 
     def login_post(self):
         """登录页表单提交（POST）：口令放在请求体里，不再出现在网址、浏览器历史和日志里。
@@ -5275,6 +5341,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             return self.need_login('提交内容不对，请重新输入')
         k = (form.get('k') or '').strip()
+        uname = (form.get('u') or '').strip()
         remain = FAILS.banned(ip)
         if remain > 0:
             log('  !! 封禁中，拒绝登录 %s（剩余 %d 秒）' % (ip, remain))
@@ -5282,11 +5349,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token, maxfails, locksec = load_auth()
         guest = load_guest()
         role = ''
+        secret = ''
+        acc_name = ''
         if k:
-            if token and eq(k, token):
-                role = 'owner'
-            elif guest and eq(k, guest):
-                role = 'guest'
+            if not uname:
+                if token and eq(k, token):
+                    role, secret = 'owner', token
+                elif guest and eq(k, guest):
+                    role, secret = 'guest', guest
+            else:
+                acc = accounts_find_by_name(uname)
+                if acc and acc.get('enabled', True):
+                    salt = str(acc.get('salt', ''))
+                    if hmac.compare_digest(account_hash(salt, k), str(acc.get('hash', ''))):
+                        role, secret = 'guest', account_secret(acc)
+                        acc_name = acc.get('name', '')
         if not role:
             msg = '请输入口令码'
             if k:
@@ -5304,7 +5381,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.need_login(msg)
         FAILS.clear(ip)
         self.role = role
-        log('  -> 登录成功：%s（%s）' % ('管理员' if role == 'owner' else '访客', ip))
+        self._session_secret = secret
+        self.account_name = acc_name
+        if acc_name:
+            try:
+                all_acc = accounts_load()
+                for a in all_acc:
+                    if a.get('name') == acc_name:
+                        a['last'] = int(time.time())
+                accounts_save(all_acc)
+            except Exception:
+                pass
+        log('  -> 登录成功：%s（%s）' % (('账号 ' + acc_name) if acc_name else
+                                       ('管理员' if role == 'owner' else '访客'), ip))
         # 口令已验明：先留好凭证，设备授权页/首页响应都会带上
         self.extra_cookie = self.set_cookie_header()
         if not self.device_gate(ip, True):
@@ -5500,6 +5589,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             u = urllib.parse.urlparse(self.path)
         else:
             u = parsed
+        if u.path == '/api/account_names':
+            # 登录页的「登录人选择」用：只回账号名，不含密码/备注等任何敏感信息
+            names = [a.get('name', '') for a in accounts_load() if a.get('enabled', True)]
+            return self.send_json({'ok': True, 'names': names})
         is_page = u.path in ('/', '/index.html')
         if not self.gate(is_page=is_page):
             return
@@ -5507,7 +5600,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             token, _, _ = load_auth()
             guest = load_guest()
             _role = getattr(self, 'role', 'owner')
-            _pw = token if _role == 'owner' else (guest if _role == 'guest' else '')
+            _is_acc = bool(getattr(self, 'account_name', ''))
+            _pw = token if _role == 'owner' else ('' if _is_acc else (guest if _role == 'guest' else ''))
             _cfg = lock_load()
             _lockdir = (_cfg.get('dir') if _cfg else '') or ''
             _lockdir = _lockdir.replace('\\', '').replace('"', '').replace("'", '')
@@ -5559,6 +5653,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.api_share_info()
         if u.path == '/api/settings':
             return self.api_settings()
+        if u.path == '/api/whoami':
+            return self.api_whoami()
+        if u.path == '/api/accounts':
+            return self.api_account_list()
+        if u.path == '/api/root_info':
+            return self.api_root_info()
         if u.path == '/api/smb_status':
             return self.api_smb_status()
         if u.path == '/file':
@@ -5590,6 +5690,137 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (OSError, TypeError):
                 continue
         return self.send_json({'ok': True, 'public': public, 'port': PORT})
+
+    def api_whoami(self):
+        """当前登录身份（管理员 / 某个访问账号 / 访客）。"""
+        role = getattr(self, 'role', 'owner')
+        if role == 'owner':
+            name = '管理员'
+        else:
+            name = getattr(self, 'account_name', '') or '访客'
+        return self.send_json({'ok': True, 'role': role, 'name': name,
+                               'is_account': bool(getattr(self, 'account_name', ''))})
+
+    def api_account_list(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以管理账号'}, 403)
+        items = []
+        for a in accounts_load():
+            items.append({'id': a.get('id', ''), 'name': a.get('name', ''),
+                          'note': a.get('note', ''), 'created': int(a.get('created') or 0),
+                          'last': int(a.get('last') or 0),
+                          'enabled': bool(a.get('enabled', True))})
+        return self.send_json({'ok': True, 'items': items})
+
+    def api_account_add(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以管理账号'}, 403)
+        qs = self.query()
+        name = str(qs.get('name') or '').strip()
+        pw = str(qs.get('pass') or '').strip()
+        note = str(qs.get('note') or '').strip()[:60]
+        bad = set(' ：:' + chr(9) + chr(10) + chr(13) + '/' + chr(92) + '|<>"' + chr(39))
+        if not (2 <= len(name) <= 20) or any(ch in bad for ch in name):
+            return self.send_json({'ok': False, 'error': '账号名需 2-20 个字符，不能含空格或特殊符号'}, 400)
+        if len(pw) < 6:
+            return self.send_json({'ok': False, 'error': '密码至少 6 位'}, 400)
+        accounts = accounts_load()
+        if any(a.get('name') == name for a in accounts):
+            return self.send_json({'ok': False, 'error': '账号已存在'}, 400)
+        if len(accounts) >= 50:
+            return self.send_json({'ok': False, 'error': '账号数量已达上限 50 个'}, 400)
+        salt = os.urandom(8).hex()
+        accounts.append({'id': os.urandom(6).hex(), 'name': name, 'salt': salt,
+                         'hash': account_hash(salt, pw), 'note': note,
+                         'created': int(time.time()), 'enabled': True, 'last': 0})
+        accounts_save(accounts)
+        log('  -> 新建访问账号：%s' % name)
+        return self.send_json({'ok': True})
+
+    def api_account_set(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以管理账号'}, 403)
+        qs = self.query()
+        aid = str(qs.get('id') or '').strip()
+        accounts = accounts_load()
+        hit = next((a for a in accounts if a.get('id') == aid), None)
+        if not hit:
+            return self.send_json({'ok': False, 'error': '账号不存在'}, 404)
+        if qs.get('pass'):
+            pw = str(qs.get('pass')).strip()
+            if len(pw) < 6:
+                return self.send_json({'ok': False, 'error': '密码至少 6 位'}, 400)
+            salt = os.urandom(8).hex()
+            hit['salt'] = salt
+            hit['hash'] = account_hash(salt, pw)
+        if 'note' in qs:
+            hit['note'] = str(qs.get('note') or '').strip()[:60]
+        if 'enabled' in qs:
+            v = str(qs.get('enabled')).strip().lower()
+            hit['enabled'] = v not in ('0', 'false', 'no', 'off')
+        accounts_save(accounts)
+        log('  -> 修改访问账号：%s' % hit.get('name', ''))
+        return self.send_json({'ok': True})
+
+    def api_account_del(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以管理账号'}, 403)
+        qs = self.query()
+        aid = str(qs.get('id') or '').strip()
+        accounts = accounts_load()
+        left = [a for a in accounts if a.get('id') != aid]
+        if len(left) == len(accounts):
+            return self.send_json({'ok': False, 'error': '账号不存在'}, 404)
+        accounts_save(left)
+        log('  -> 删除访问账号：%s' % aid)
+        return self.send_json({'ok': True})
+
+    def api_root_info(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以查看共享目录'}, 403)
+        return self.send_json({'ok': True, 'path': ROOT})
+
+    def api_root_set(self):
+        """切换共享文件夹：立即生效（ROOT 变量），并写入 share_dir.txt 与桌面配置以便重启后仍生效。"""
+        global ROOT
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以修改共享目录'}, 403)
+        qs = self.query()
+        path = str(qs.get('path') or '').strip().strip('"')
+        if not path:
+            return self.send_json({'ok': False, 'error': '请选择共享文件夹'}, 400)
+        path = os.path.abspath(path)
+        try:
+            os.makedirs(path, exist_ok=True)
+            probe = os.path.join(path, '.ps_write_test')
+            with open(probe, 'w', encoding='utf-8') as f:
+                f.write('ok')
+            os.remove(probe)
+        except OSError as e:
+            return self.send_json({'ok': False, 'error': '目录不可写：%s' % e}, 400)
+        try:
+            with open(os.path.join(BASE, 'share_dir.txt'), 'w', encoding='utf-8') as f:
+                f.write(path)
+        except OSError as e:
+            return self.send_json({'ok': False, 'error': '保存配置失败：%s' % e}, 500)
+        ROOT = path
+        os.makedirs(ROOT, exist_ok=True)
+        # 同步桌面启动器配置（desktop.json 的 share），下次由启动器拉起服务时沿用
+        for cfg_path in (os.path.join(BASE, 'desktop.json'),
+                         os.path.join(os.environ.get('APPDATA', ''), '手机互传', 'desktop.json')):
+            try:
+                if not cfg_path or not os.path.isfile(cfg_path):
+                    continue
+                with open(cfg_path, encoding='utf-8') as f:
+                    cfg = json.load(f)
+                if isinstance(cfg, dict):
+                    cfg['share'] = path
+                    with open(cfg_path, 'w', encoding='utf-8') as f:
+                        json.dump(cfg, f, ensure_ascii=False)
+            except Exception:
+                pass
+        log('  -> 共享目录已切换：%s' % ROOT)
+        return self.send_json({'ok': True, 'path': ROOT})
 
     def api_settings(self):
         """给「设置」页用：返回当前口令码/访客口令的设置状态（不返回明文）与封禁策略。
@@ -6008,6 +6239,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.api_share_info()
         if u.path == '/api/settings_set':
             return self.api_settings_set()
+        if u.path == '/api/account_add':
+            return self.api_account_add()
+        if u.path == '/api/account_set':
+            return self.api_account_set()
+        if u.path == '/api/account_del':
+            return self.api_account_del()
+        if u.path == '/api/root_set':
+            return self.api_root_set()
         if u.path == '/api/smb_set':
             return self.api_smb_set()
         if u.path == '/api/unlock':
