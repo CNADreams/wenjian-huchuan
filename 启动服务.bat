@@ -41,22 +41,23 @@ if not exist "%VENV%\Scripts\python.exe" (
 
 set "VPY=%VENV%\Scripts\python.exe"
 
-if not exist "%VENV%\.deps_ok" (
+"%VPY%" -c "import segno, pystray, PIL" >nul 2>nul
+if errorlevel 1 (
   echo [PhoneShare] Installing dependencies...
   "%VPY%" -m pip install --disable-pip-version-check -r requirements.txt
   if errorlevel 1 (
     echo [PhoneShare] Default pip index failed, trying Tsinghua mirror...
     "%VPY%" -m pip install --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
   )
+  "%VPY%" -c "import segno, pystray, PIL" >nul 2>nul
   if errorlevel 1 (
     echo [PhoneShare] Dependency installation failed. Check network and try again.
     pause
     exit /b 1
   )
-  type nul > "%VENV%\.deps_ok"
 )
 
-"%VPY%" "tools\run_server.py" %*
+"%VPY%" -u "tools\run_server.py" %*
 set "CODE=%ERRORLEVEL%"
 if not "%CODE%"=="0" pause
 exit /b %CODE%
