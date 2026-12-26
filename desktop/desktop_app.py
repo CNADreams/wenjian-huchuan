@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v8.6 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v8.7 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
-v8.6：修复 64 位 NMHDR 布局导致双击/右键通知失效；分享页内嵌二维码与刷新；
-通知页合并系统通知与删除申请；重做输入对话框；优化群聊显示。
+v8.7：文件页改为网页同款磁贴网格（文件夹图标/图片缩略图/类型徽标、多选、右键菜单、滚轮滚动）；
+v8.6 起：修复 64 位 NMHDR 通知解析；分享页内嵌可刷新二维码；通知与删除申请合并；重做输入对话框。
 手机端与网页端继续使用 serve.py 自带界面。
 """
 
@@ -15,6 +15,7 @@ import http.cookiejar
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -22,7 +23,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '8.6'
+VER = '8.7'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -96,6 +97,11 @@ APIS = [
     (gdi32.SetBkColor, [PVOID, DWORD], DWORD),
     (gdi32.SetBkMode, [PVOID, INT], INT),
     (gdi32.GetStockObject, [INT], PVOID),
+    (gdi32.Ellipse, [PVOID, INT, INT, INT, INT], BOOL),
+    (user32.SetScrollInfo, [HWND, INT, PVOID, BOOL], INT),
+    (user32.GetScrollInfo, [HWND, INT, PVOID], BOOL),
+    (user32.GetKeyState, [INT], ctypes.c_short),
+    (user32.TrackMouseEvent, [PVOID], BOOL),
     (user32.DrawTextW, [PVOID, wintypes.LPCWSTR, INT, PVOID, UINT], INT),
     (user32.GetCursorPos, [PVOID], BOOL),
     (user32.ScreenToClient, [HWND, PVOID], BOOL),
@@ -152,6 +158,8 @@ gdiplus.GdipDeleteGraphics.argtypes = [PVOID]
 gdiplus.GdipDeleteGraphics.restype = INT
 gdiplus.GdipDisposeImage.argtypes = [PVOID]
 gdiplus.GdipDisposeImage.restype = INT
+gdiplus.GdipGetImageThumbnail.argtypes = [PVOID, UINT, UINT, ctypes.POINTER(PVOID), PVOID, PVOID]
+gdiplus.GdipGetImageThumbnail.restype = INT
 
 _GDIP = {'token': ctypes.c_size_t(0), 'ready': False}
 
@@ -250,6 +258,15 @@ class NMCUSTOMDRAW(ctypes.Structure):
                 ('dwItemSpec', ctypes.c_size_t), ('uItemState', UINT), ('lItemlParam', LPARAM)]
 
 
+class SCROLLINFO(ctypes.Structure):
+    _fields_ = [('cbSize', UINT), ('fMask', UINT), ('nMin', INT), ('nMax', INT),
+                ('nPage', UINT), ('nPos', INT), ('nTrackPos', INT)]
+
+
+class TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [('cbSize', DWORD), ('dwFlags', DWORD), ('hwndTrack', HWND), ('dwHoverTime', DWORD)]
+
+
 class LVHITTESTINFO(ctypes.Structure):
     _fields_ = [('pt', wintypes.POINT), ('flags', UINT), ('iItem', INT),
                 ('iSubItem', INT), ('iGroup', INT), ('cGroup', UINT)]
@@ -313,8 +330,31 @@ WM_KEYDOWN = 0x0100
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_SETFOCUS = 0x0007
+WM_VSCROLL = 0x0115
 WM_MOUSEWHEEL = 0x020A
+WM_MOUSELEAVE = 0x02A3
 WM_DROPFILES = 0x0233
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+SB_VERT = 1
+SB_LINEUP = 0
+SB_LINEDOWN = 1
+SB_PAGEUP = 2
+SB_PAGEDOWN = 3
+SB_THUMBPOSITION = 4
+SB_THUMBTRACK = 5
+SB_TOP = 6
+SB_BOTTOM = 7
+SIF_RANGE = 0x1
+SIF_PAGE = 0x2
+SIF_POS = 0x4
+SIF_TRACKPOS = 0x10
+DT_WORDBREAK = 0x0010
 VK_ESCAPE = 0x1B
 VK_LEFT = 0x25
 VK_RIGHT = 0x27
@@ -420,6 +460,7 @@ FONT = make_font(-14)
 FONT_BOLD = make_font(-14, 700)
 FONT_SMALL = make_font(-12)
 FONT_BRAND = make_font(-19, 700)
+FONT_EXT = make_font(-19, 700)
 BG_BRUSH = gdi32.CreateSolidBrush(COL_BG)
 CARD_BRUSH = gdi32.CreateSolidBrush(COL_CARD)
 B_STYLE = {}
@@ -469,14 +510,14 @@ STATE = {
     'cur': '', 'entries': [], 'texts': [],
     'nav': [], 'reg': {}, 'active': None,
     'devid': '', 'chats': [], 'groups': [], 'devs': [], 'delreq': [], 'notes': [],
-    'scope': '', 'scope_names': [], 'notice_rows': [], 'qr_png': b'', 'qr_tmp': '', 'qr_for': '',
+    'scope': '', 'scope_names': [], 'notice_rows': [], 'qr_png': b'', 'qr_tmp': '', 'qr_for': '', 'grid': None,
 }
 JAR = http.cookiejar.CookieJar()
 OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.6')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.7')]
 
 
 def load_saved_cookie():
@@ -673,7 +714,7 @@ def login_flow(owner):
         req = urllib.request.Request(
             STATE['base'] + '/login', data=body, method='POST',
             headers={'Content-Type': 'application/x-www-form-urlencoded',
-                     'User-Agent': 'PhoneShare-Native/8.6'})
+                     'User-Agent': 'PhoneShare-Native/8.7'})
         try:
             with op.open(req, timeout=15) as resp:
                 status = resp.status
@@ -936,8 +977,15 @@ def lv_selected_all(lv, items):
 
 def select_all_list():
     """把当前文件列表全部条目标记为选中。"""
-    lv = user32.GetDlgItem(STATE['hwnd'], CID_LIST)
     n = len(STATE['entries'])
+    if STATE.get('grid'):
+        GRID['sel'] = set(range(n))
+        if n:
+            user32.SetFocus(STATE['grid'])
+        user32.InvalidateRect(STATE['grid'], None, False)
+        log_status('已全选 %d 项' % n)
+        return
+    lv = user32.GetDlgItem(STATE['hwnd'], CID_LIST)
     it = LVITEMW()
     it.mask = LVIF_STATE
     it.stateMask = LVIS_SELECTED
@@ -950,23 +998,503 @@ def select_all_list():
     log_status('已全选 %d 项' % n)
 
 
-def lv_item_at(lv, x, y):
-    """按坐标返回列表行号（基于可见首行与行高计算，LVM_HITTEST 在部分系统上返回不可靠）。"""
-    n = int(lv_send(lv, LVM_GETITEMCOUNT, 0, 0))
-    if n <= 0 or x < 0 or y < 0:
-        return -1
-    top = int(lv_send(lv, 0x1027, 0, 0))          # LVM_GETTOPINDEX
-    if top < 0:
-        top = 0
-    if top >= n:
-        return -1
+# ---------- 文件磁贴网格（仿网页端图标视图） ----------
+GRID = {'sel': set(), 'anchor': -1, 'hover': -1, 'scroll': 0, 'rects': [],
+        'cols': 1, 'content_h': 0, 'bmps': {}, 'files': {}, 'gen': 0, 'tracking': False}
+GRID_TILE_W = 150
+GRID_TILE_H = 172
+GRID_GAP = 10
+GRID_PAD = 12
+GRID_THUMB_H = 94
+
+
+def kind_of(name):
+    ext = os.path.splitext(name)[1].lower().lstrip('.')
+    if ext in ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', '3gp', 'ts', 'flv', 'wmv'):
+        return 'vid'
+    if ext in ('mp3', 'flac', 'wav', 'aac', 'm4a', 'ogg', 'opus', 'ape', 'wma'):
+        return 'aud'
+    if ext in ('zip', 'rar', '7z', 'apk', 'gz', 'bz2', 'xz', 'zst', 'exe', 'msi', 'dmg'):
+        return 'zip'
+    if ext in ('jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'heif', 'svg'):
+        return 'img'
+    if ext in ('pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'lrc',
+               'html', 'css', 'js', 'json', 'py', 'ini'):
+        return 'doc'
+    return 'other'
+
+
+def ext_label(name):
+    i = name.rfind('.')
+    x = name[i + 1:].upper() if i > 0 else ''
+    return (x or 'FILE')[:4]
+
+
+BADGE_COLORS = {
+    'doc': (rgb(233, 239, 255), rgb(53, 104, 240)),
+    'img': (rgb(232, 246, 238), rgb(30, 158, 90)),
+    'vid': (rgb(240, 234, 255), rgb(107, 70, 229)),
+    'aud': (rgb(255, 241, 227), rgb(217, 130, 43)),
+    'zip': (rgb(253, 238, 238), rgb(221, 71, 71)),
+    'other': (rgb(240, 242, 247), rgb(121, 131, 154)),
+}
+
+
+def date_short(ts):
+    try:
+        t = time.localtime(int(ts))
+        n = time.localtime()
+        return time.strftime('%m-%d', t) if t.tm_year == n.tm_year else time.strftime('%Y-%m-%d', t)
+    except (ValueError, TypeError, OSError):
+        return ''
+
+
+def grid_free_assets():
+    for item in list(GRID['bmps'].values()):
+        try:
+            gdiplus.GdipDisposeImage(ctypes.c_void_p(item[0]))
+        except Exception:
+            pass
+    GRID['bmps'].clear()
+    for pf in list(GRID['files'].values()):
+        try:
+            os.remove(pf)
+        except OSError:
+            pass
+    GRID['files'].clear()
+
+
+def grid_prefetch_thumbs(hwnd, entries, gen):
+    def work():
+        for e in entries:
+            if GRID['gen'] != gen:
+                return
+            if e.get('type') != 'file' or not e.get('image'):
+                continue
+            rel = e.get('path') or e.get('name') or ''
+            if not rel or rel in GRID['files'] or rel in GRID['bmps']:
+                continue
+            ok, body, _ = api('GET', '/thumb?path=%s&s=240' % q(rel), binary=True, timeout=20)
+            if GRID['gen'] != gen:
+                return
+            if not ok or not isinstance(body, (bytes, bytearray)) or len(body) < 64:
+                # 服务端缩略图不可用时，回退下载原图（限制体积与数量），本地由 GDI+ 缩小
+                try:
+                    fsize = int(e.get('size') or 0)
+                except (TypeError, ValueError):
+                    fsize = 0
+                if fsize > 12 * 1024 * 1024 or len(GRID['files']) >= 80:
+                    continue
+                ok, body, _ = api('GET', '/file?path=' + q(rel), binary=True, timeout=30)
+                if GRID['gen'] != gen:
+                    return
+                if not ok or not isinstance(body, (bytes, bytearray)) or not body:
+                    continue
+            tmpdir = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+            try:
+                os.makedirs(tmpdir, exist_ok=True)
+                tmp = os.path.join(tmpdir, 'gt_%d_%d_%d.bin' % (os.getpid(), gen, len(GRID['files'])))
+                with open(tmp, 'wb') as f:
+                    f.write(body)
+            except OSError:
+                continue
+            GRID['files'][rel] = tmp
+            try:
+                user32.InvalidateRect(hwnd, None, False)
+            except Exception:
+                pass
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def grid_compute(cw):
+    entries = STATE['entries']
+    n = len(entries)
+    usable = max(1, cw - GRID_PAD * 2)
+    cols = max(1, (usable + GRID_GAP) // (GRID_TILE_W + GRID_GAP))
+    rects = []
+    for i in range(n):
+        col, row = i % cols, i // cols
+        x = GRID_PAD + col * (GRID_TILE_W + GRID_GAP)
+        y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
+        rects.append((x, y, x + GRID_TILE_W, y + GRID_TILE_H))
+    rows = (n + cols - 1) // cols if n else 0
+    content_h = GRID_PAD * 2 + rows * (GRID_TILE_H + GRID_GAP) - (GRID_GAP if rows else 0)
+    GRID['cols'] = cols
+    GRID['rects'] = rects
+    GRID['content_h'] = max(0, content_h)
+    return rects, GRID['content_h']
+
+
+def grid_sync_scroll(hwnd, cw=None):
     rc = RECT()
-    lv_send(lv, 0x100E, top, ctypes.byref(rc))    # LVM_GETITEMRECT
-    hgt = rc.bottom - rc.top
-    if hgt <= 0 or y < rc.top:
-        return -1
-    idx = top + (y - rc.top) // hgt
-    return idx if 0 <= idx < n else -1
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    cw = rc.right if cw is None else cw
+    page = max(1, rc.bottom - rc.top)
+    rects, content_h = grid_compute(cw)
+    max_scroll = max(0, content_h - page)
+    GRID['scroll'] = max(0, min(max_scroll, GRID['scroll']))
+    si = SCROLLINFO()
+    si.cbSize = ctypes.sizeof(SCROLLINFO)
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS
+    si.nMin = 0
+    si.nMax = max(0, content_h - 1)
+    si.nPage = page
+    si.nPos = GRID['scroll']
+    user32.SetScrollInfo(hwnd, SB_VERT, ctypes.byref(si), True)
+
+
+def grid_reset():
+    GRID['gen'] += 1
+    grid_free_assets()
+    GRID['sel'] = set()
+    GRID['anchor'] = -1
+    GRID['hover'] = -1
+    GRID['scroll'] = 0
+    hwnd = STATE.get('grid')
+    if not hwnd:
+        return
+    grid_sync_scroll(hwnd)
+    user32.InvalidateRect(hwnd, None, True)
+    grid_prefetch_thumbs(hwnd, list(STATE['entries']), GRID['gen'])
+
+
+def grid_hit(hwnd, x, y):
+    rc = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    rects, _ = grid_compute(rc.right)
+    y2 = y + GRID['scroll']
+    for i, (l, t, r, b) in enumerate(rects):
+        if l <= x < r and t <= y2 < b:
+            return i
+    return -1
+
+
+def draw_folder_icon(hdc, x, y):
+    br = gdi32.CreateSolidBrush(COL_ACCENT)
+    old = gdi32.SelectObject(hdc, br)
+    gdi32.RoundRect(hdc, x, y + 2, x + 30, y + 20, 8, 8)
+    gdi32.RoundRect(hdc, x, y + 10, x + 58, y + 46, 10, 10)
+    gdi32.SelectObject(hdc, old)
+    gdi32.DeleteObject(br)
+    br2 = gdi32.CreateSolidBrush(rgb(122, 162, 255))
+    old2 = gdi32.SelectObject(hdc, br2)
+    gdi32.RoundRect(hdc, x + 4, y + 17, x + 54, y + 42, 8, 8)
+    gdi32.SelectObject(hdc, old2)
+    gdi32.DeleteObject(br2)
+
+
+def draw_ext_badge(hdc, tx, ty, tw, th, name):
+    k = kind_of(name)
+    bg, fg = BADGE_COLORS.get(k, BADGE_COLORS['other'])
+    bx = tx + max(0, (tw - 66) // 2)
+    by = ty + max(0, (th - 66) // 2)
+    br = gdi32.CreateSolidBrush(bg)
+    old = gdi32.SelectObject(hdc, br)
+    gdi32.RoundRect(hdc, bx, by, bx + 66, by + 66, 18, 18)
+    gdi32.SelectObject(hdc, old)
+    gdi32.DeleteObject(br)
+    gdi32.SetTextColor(hdc, fg)
+    of = gdi32.SelectObject(hdc, FONT_EXT)
+    rc = RECT(bx, by, bx + 66, by + 66)
+    user32.DrawTextW(hdc, ext_label(name), -1, ctypes.byref(rc),
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    gdi32.SelectObject(hdc, of)
+
+
+def grid_paint(hwnd):
+    ps = PAINTSTRUCT()
+    hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+    rc = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    cw, ch = rc.right, rc.bottom
+    _fill_rect(hdc, 0, 0, cw, ch, CARD_BRUSH)
+    rects, _ = grid_compute(cw)
+    scroll = GRID['scroll']
+    gdi32.SetBkMode(hdc, TRANSPARENT)
+    entries = STATE['entries']
+    if not entries:
+        gdi32.SetTextColor(hdc, COL_SUB)
+        of = gdi32.SelectObject(hdc, FONT)
+        er = RECT(0, 0, cw, ch)
+        user32.DrawTextW(hdc, '这个文件夹是空的', -1, ctypes.byref(er),
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        gdi32.SelectObject(hdc, of)
+    img_tiles = []
+    for i, e in enumerate(entries):
+        l, t, r, b = rects[i]
+        t -= scroll
+        b -= scroll
+        if b < 0 or t > ch:
+            continue
+        selected = i in GRID['sel']
+        if selected:
+            fill, border, bw = COL_ACCENT2, COL_ACCENT, 2
+        elif i == GRID['hover']:
+            fill, border, bw = rgb(248, 251, 255), rgb(190, 205, 245), 1
+        else:
+            fill, border, bw = COL_CARD, COL_LINE, 1
+        br = gdi32.CreateSolidBrush(fill)
+        pen = gdi32.CreatePen(0, bw, border)
+        ob = gdi32.SelectObject(hdc, br)
+        op = gdi32.SelectObject(hdc, pen)
+        gdi32.RoundRect(hdc, l, t, r, b, 26, 26)
+        gdi32.SelectObject(hdc, ob)
+        gdi32.SelectObject(hdc, op)
+        gdi32.DeleteObject(br)
+        gdi32.DeleteObject(pen)
+        tx, ty, tw, th = l + 10, t + 10, (r - l) - 20, GRID_THUMB_H
+        br2 = gdi32.CreateSolidBrush(COL_CARD2)
+        ob2 = gdi32.SelectObject(hdc, br2)
+        gdi32.RoundRect(hdc, tx, ty, tx + tw, ty + th, 18, 18)
+        gdi32.SelectObject(hdc, ob2)
+        gdi32.DeleteObject(br2)
+        name = e.get('name', '')
+        if e.get('type') == 'dir':
+            draw_folder_icon(hdc, tx + (tw - 58) // 2, ty + (th - 46) // 2)
+        elif e.get('image'):
+            rel = e.get('path') or name
+            if rel in GRID['files'] or rel in GRID['bmps']:
+                img_tiles.append((rel, tx + 2, ty + 2, tw - 4, th - 4))
+            else:
+                draw_ext_badge(hdc, tx, ty, tw, th, name)
+        else:
+            draw_ext_badge(hdc, tx, ty, tw, th, name)
+        gdi32.SetTextColor(hdc, COL_TXT)
+        of = gdi32.SelectObject(hdc, FONT)
+        nr = RECT(l + 8, t + GRID_THUMB_H + 16, r - 8, t + GRID_THUMB_H + 48)
+        user32.DrawTextW(hdc, name, -1, ctypes.byref(nr),
+                         DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | 0x00002000)
+        if e.get('type') != 'dir':
+            sub = ('%s · %s' % (e.get('size_h', ''), date_short(e.get('mtime')))).strip(' ·')
+            gdi32.SetTextColor(hdc, COL_SUB)
+            gdi32.SelectObject(hdc, FONT_SMALL)
+            sr = RECT(l + 8, t + GRID_TILE_H - 26, r - 8, t + GRID_TILE_H - 8)
+            user32.DrawTextW(hdc, sub, -1, ctypes.byref(sr),
+                             DT_CENTER | DT_SINGLELINE | DT_NOPREFIX)
+        gdi32.SelectObject(hdc, of)
+        if selected:
+            cx, cy = r - 18, t + 18
+            brs = gdi32.CreateSolidBrush(COL_ACCENT)
+            obs = gdi32.SelectObject(hdc, brs)
+            gdi32.Ellipse(hdc, cx - 9, cy - 9, cx + 9, cy + 9)
+            gdi32.SelectObject(hdc, obs)
+            gdi32.DeleteObject(brs)
+            penw = gdi32.CreatePen(0, 2, COL_CARD)
+            opp = gdi32.SelectObject(hdc, penw)
+            gdi32.MoveToEx(hdc, cx - 4, cy, None)
+            gdi32.LineTo(hdc, cx - 1, cy + 3)
+            gdi32.LineTo(hdc, cx + 4, cy - 3)
+            gdi32.SelectObject(hdc, opp)
+            gdi32.DeleteObject(penw)
+    if img_tiles and gdip_start():
+        gg = PVOID()
+        if gdiplus.GdipCreateFromHDC(hdc, ctypes.byref(gg)) == 0:
+            gdiplus.GdipSetInterpolationMode(gg, 7)
+            for rel, x, y, w, h in img_tiles:
+                item = GRID['bmps'].get(rel)
+                if not item:
+                    tmp = GRID['files'].get(rel, '')
+                    if not tmp or not os.path.isfile(tmp):
+                        continue
+                    pc = PVOID()
+                    if gdiplus.GdipCreateBitmapFromFile(tmp, ctypes.byref(pc)) != 0 or not pc:
+                        continue
+                    tb = PVOID()
+                    if gdiplus.GdipGetImageThumbnail(pc, 240, 240, ctypes.byref(tb), None, None) == 0 and tb:
+                        gdiplus.GdipDisposeImage(pc)
+                        pc = tb
+                    iw, ih = UINT(), UINT()
+                    gdiplus.GdipGetImageWidth(pc, ctypes.byref(iw))
+                    gdiplus.GdipGetImageHeight(pc, ctypes.byref(ih))
+                    item = (pc.value, iw.value, ih.value)
+                    GRID['bmps'][rel] = item
+                pcv, iw, ih = item
+                if iw <= 0 or ih <= 0:
+                    continue
+                sc = min(w / float(iw), h / float(ih))
+                dw = max(1, int(iw * sc))
+                dh = max(1, int(ih * sc))
+                gdiplus.GdipDrawImageRectI(gg, ctypes.c_void_p(pcv),
+                                           x + (w - dw) // 2, y + (h - dh) // 2, dw, dh)
+            gdiplus.GdipDeleteGraphics(gg)
+    user32.EndPaint(hwnd, ctypes.byref(ps))
+
+
+def _lp_xy(lparam):
+    return ctypes.c_short(lparam & 0xFFFF).value, ctypes.c_short((lparam >> 16) & 0xFFFF).value
+
+
+def grid_mouse_down(hwnd, lparam):
+    x, y = _lp_xy(lparam)
+    user32.SetFocus(hwnd)
+    idx = grid_hit(hwnd, x, y)
+    ctrl = bool(user32.GetKeyState(VK_CONTROL) & 0x8000)
+    shift = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
+    if idx < 0:
+        if not ctrl:
+            GRID['sel'].clear()
+        GRID['anchor'] = -1
+    elif shift and GRID['anchor'] >= 0:
+        lo, hi = sorted((GRID['anchor'], idx))
+        if not ctrl:
+            GRID['sel'].clear()
+        GRID['sel'].update(range(lo, hi + 1))
+    elif ctrl:
+        if idx in GRID['sel']:
+            GRID['sel'].discard(idx)
+        else:
+            GRID['sel'].add(idx)
+        GRID['anchor'] = idx
+    else:
+        GRID['sel'] = {idx}
+        GRID['anchor'] = idx
+    user32.InvalidateRect(hwnd, None, False)
+
+
+def grid_dblclick(hwnd, lparam):
+    x, y = _lp_xy(lparam)
+    idx = grid_hit(hwnd, x, y)
+    if idx < 0:
+        return
+    GRID['sel'] = {idx}
+    GRID['anchor'] = idx
+    user32.InvalidateRect(hwnd, None, False)
+    do_file_double_click()
+
+
+@WNDPROC
+def grid_proc(hwnd, message, wparam, lparam):
+    if message == WM_PAINT:
+        try:
+            grid_paint(hwnd)
+        except Exception as ex:
+            log_status('绘制文件网格出错：%s' % ex)
+            ps = PAINTSTRUCT()
+            hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+        return 0
+    if message == WM_ERASEBKGND:
+        rc = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
+        return 1
+    if message == WM_SIZE:
+        try:
+            grid_sync_scroll(hwnd, ctypes.c_ushort(lparam & 0xFFFF).value)
+        except Exception:
+            pass
+        user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_LBUTTONDOWN:
+        grid_mouse_down(hwnd, lparam)
+        return 0
+    if message == WM_LBUTTONDBLCLK:
+        grid_dblclick(hwnd, lparam)
+        return 0
+    if message == WM_RBUTTONUP:
+        try:
+            file_context_menu()
+        except Exception as ex:
+            msgbox('菜单出错：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+        return 0
+    if message == WM_MOUSEMOVE:
+        x, y = _lp_xy(lparam)
+        idx = grid_hit(hwnd, x, y)
+        if idx != GRID['hover']:
+            GRID['hover'] = idx
+            user32.InvalidateRect(hwnd, None, False)
+        if not GRID['tracking']:
+            tme = TRACKMOUSEEVENT()
+            tme.cbSize = ctypes.sizeof(TRACKMOUSEEVENT)
+            tme.dwFlags = 0x00000002
+            tme.hwndTrack = hwnd
+            user32.TrackMouseEvent(ctypes.byref(tme))
+            GRID['tracking'] = True
+        return 0
+    if message == WM_MOUSELEAVE:
+        GRID['tracking'] = False
+        if GRID['hover'] != -1:
+            GRID['hover'] = -1
+            user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_MOUSEWHEEL:
+        delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value
+        rc = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        grid_compute(rc.right)
+        page = max(1, rc.bottom - rc.top)
+        max_scroll = max(0, GRID['content_h'] - page)
+        GRID['scroll'] = max(0, min(max_scroll, GRID['scroll'] - int(delta / 120.0 * 90)))
+        grid_sync_scroll(hwnd)
+        user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_VSCROLL:
+        code = wparam & 0xFFFF
+        rc = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        grid_compute(rc.right)
+        page = max(1, rc.bottom - rc.top)
+        max_scroll = max(0, GRID['content_h'] - page)
+        si = SCROLLINFO()
+        si.cbSize = ctypes.sizeof(SCROLLINFO)
+        si.fMask = SIF_TRACKPOS
+        user32.GetScrollInfo(hwnd, SB_VERT, ctypes.byref(si))
+        cur = GRID['scroll']
+        if code == SB_LINEUP:
+            new = cur - 48
+        elif code == SB_LINEDOWN:
+            new = cur + 48
+        elif code == SB_PAGEUP:
+            new = cur - page
+        elif code == SB_PAGEDOWN:
+            new = cur + page
+        elif code in (SB_THUMBTRACK, SB_THUMBPOSITION):
+            new = si.nTrackPos
+        elif code == SB_TOP:
+            new = 0
+        elif code == SB_BOTTOM:
+            new = max_scroll
+        else:
+            new = cur
+        GRID['scroll'] = max(0, min(max_scroll, new))
+        grid_sync_scroll(hwnd)
+        user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_KEYDOWN:
+        if wparam == VK_RETURN:
+            do_file_double_click()
+            return 0
+        if wparam == 0x41 and (user32.GetKeyState(VK_CONTROL) & 0x8000):
+            select_all_list()
+            return 0
+        if wparam == VK_ESCAPE:
+            GRID['sel'].clear()
+            user32.InvalidateRect(hwnd, None, False)
+            return 0
+        return 0
+    if message == WM_SETFOCUS or message == WM_KILLFOCUS:
+        user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_DESTROY:
+        grid_free_assets()
+        return 0
+    return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+
+def make_grid(parent, cid):
+    wc = WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    wc.style = 0x000B                 # CS_VREDRAW | CS_HREDRAW | CS_DBLCLKS
+    wc.hInstance = kernel32.GetModuleHandleW(None)
+    wc.lpfnWndProc = grid_proc
+    wc.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+    wc.hbrBackground = CARD_BRUSH
+    wc.lpszClassName = 'PhoneShareFileGrid'
+    user32.RegisterClassExW(ctypes.byref(wc))
+    return user32.CreateWindowExW(0, 'PhoneShareFileGrid', '',
+                                  WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
+                                  0, 0, 400, 200, parent, cid, wc.hInstance, None)
 
 
 def fmt_time(ts):
@@ -1006,7 +1534,7 @@ def load_dir(rel=''):
     rows = [(e.get('name', ''), '文件夹' if e.get('type') == 'dir' else '文件',
              '' if e.get('type') == 'dir' else e.get('size_h', ''),
              fmt_time(e.get('mtime')), e.get('path', '')) for e in STATE['entries']]
-    fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_LIST), rows)
+    grid_reset()
     set_text(STATE['hwnd'], STATE['cur'], CID_ADDR)
     update_file_toolbar()
     log_status('共 %d 项 · 文件' % len(rows))
@@ -1021,7 +1549,7 @@ def load_deleted():
     STATE['entries'] = list(obj.get('entries', []))
     rows = [(e.get('name', ''), '文件夹' if e.get('type') == 'dir' else '文件',
              e.get('size_h', ''), e.get('deleted_at', ''), e.get('id', '')) for e in STATE['entries']]
-    fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_LIST), rows)
+    grid_reset()
     set_text(STATE['hwnd'], '回收站（保留 %s 天，共 %s）'
              % (obj.get('retain_days', ''), obj.get('total_h', '')), CID_ADDR)
     update_file_toolbar()
@@ -1041,7 +1569,7 @@ def do_search():
     rows = [(e.get('name', ''), '文件夹' if e.get('type') == 'dir' else '文件',
              '' if e.get('type') == 'dir' else e.get('size_h', ''),
              fmt_time(e.get('mtime')), e.get('path', '')) for e in STATE['entries']]
-    fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_LIST), rows)
+    grid_reset()
     set_text(STATE['hwnd'], '搜索「%s」的结果' % kw, CID_ADDR)
     update_file_toolbar()
     log_status('搜索「%s」：%d 条结果' % (kw, len(rows)))
@@ -1061,12 +1589,16 @@ def update_file_toolbar():
             user32.ShowWindow(h, SW_SHOW if show else SW_HIDE)
 
 
-def selected_file():
-    return lv_selected(user32.GetDlgItem(STATE['hwnd'], CID_LIST), STATE['entries'])
-
-
 def selected_files():
+    if STATE.get('grid'):
+        es = STATE['entries']
+        return [es[i] for i in sorted(GRID['sel']) if 0 <= i < len(es)]
     return lv_selected_all(user32.GetDlgItem(STATE['hwnd'], CID_LIST), STATE['entries'])
+
+
+def selected_file():
+    es = selected_files()
+    return es[0] if es else None
 
 
 def upload_paths(paths, target=None):
@@ -2455,23 +2987,19 @@ def open_popup_menu(owner, items):
 
 
 def file_context_menu():
-    """文件列表右键菜单：按选中项类型与数量给出网页端等价操作。"""
-    lv = user32.GetDlgItem(STATE['hwnd'], CID_LIST)
+    """文件磁贴右键菜单：按选中项类型与数量给出网页端等价操作。"""
+    grid = STATE.get('grid')
+    if not grid:
+        return
     pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
-    user32.ScreenToClient(lv, ctypes.byref(pt))
-    hit = lv_item_at(lv, pt.x, pt.y)
+    user32.ScreenToClient(grid, ctypes.byref(pt))
+    hit = grid_hit(grid, pt.x, pt.y)
     entries = STATE['entries']
-    if 0 <= hit < len(entries):
-        sel = lv_selected_all(lv, entries)
-        if entries[hit] not in sel:
-            st = LVITEMW()
-            st.mask = LVIF_STATE
-            st.stateMask = LVIS_SELECTED
-            for i in range(len(entries)):
-                st.iItem = i
-                st.state = LVIS_SELECTED if i == hit else 0
-                lv_send(lv, LVM_SETITEMSTATE, i, ctypes.byref(st))
+    if 0 <= hit < len(entries) and hit not in GRID['sel']:
+        GRID['sel'] = {hit}
+        GRID['anchor'] = hit
+        user32.InvalidateRect(grid, None, False)
     sel = selected_files()
     if STATE['file_mode'] == 'recycle':
         if sel:
@@ -2557,8 +3085,7 @@ def create_views(hwnd):
             ('彻底删除', CID_PURGE, 'danger'), ('刷新', CID_REFRESH, 'default')]:
         btn(hwnd, text, cid, 'files', style)
     edit(hwnd, '', CID_ADDR, 'files', ES_AUTOHSCROLL)
-    STATE['list'] = reg('files', make_lv(hwnd, CID_LIST, [
-        ('名称', 340), ('类型', 90), ('大小', 120), ('修改时间', 180), ('路径', 300)]))
+    STATE['grid'] = reg('files', make_grid(hwnd, CID_LIST))
 
     # 分享视图
     for text, cid, style in [('复制公网地址', CID_S_COPY, 'primary'),
