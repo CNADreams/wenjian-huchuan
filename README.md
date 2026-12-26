@@ -18,7 +18,7 @@ server/
   清理缓存.py               可再生缓存清理脚本
 desktop/
   launcher.py               Windows 桌面启动器（托盘、通知、复用/拉起服务）
-  desktop_app.py            纯 Win32 原生桌面窗口（文件、分享、通知、群聊、设备、版本更新、后台设置七大视图，调用本地服务接口，不依赖浏览器）
+  desktop_app.py            纯 Win32 原生桌面窗口（网页风格侧边栏与卡片界面；文件、分享、通知、群聊、设备、版本更新、后台设置七大视图；支持多选批量操作、拖拽上传、群聊发图片视频、内置图片查看器连续浏览与右键菜单，调用本地服务接口，不依赖浏览器）
   installer.py              安装器
   native_ui.py              安装器使用的原生界面
   pstool-service.spec       服务端 PyInstaller 配置

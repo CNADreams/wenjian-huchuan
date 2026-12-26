@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v8.4 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v8.5 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
+v8.5 补齐：多选批量操作、拖拽上传、群聊发图片/视频、内置图片查看器连续浏览。
 手机端与网页端继续使用 serve.py 自带界面。
 """
 
@@ -20,7 +21,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '8.4'
+VER = '8.5'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -41,6 +42,7 @@ LPARAM = wintypes.LPARAM
 LRESULT = ctypes.c_ssize_t
 HINSTANCE = HICON = HCURSOR = HBRUSH = HANDLE = PVOID
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, UINT, WPARAM, LPARAM)
+ENUMPROC = ctypes.WINFUNCTYPE(BOOL, HWND, LPARAM)
 
 APIS = [
     (user32.RegisterClassExW, [PVOID], wintypes.ATOM),
@@ -74,12 +76,30 @@ APIS = [
     (user32.EndPaint, [HWND, PVOID], BOOL),
     (user32.SetForegroundWindow, [HWND], BOOL),
     (user32.IsWindowVisible, [HWND], BOOL),
+    (user32.FindWindowW, [wintypes.LPCWSTR, wintypes.LPCWSTR], HWND),
     (user32.OpenClipboard, [HWND], BOOL),
     (user32.EmptyClipboard, [], BOOL),
     (user32.SetClipboardData, [UINT, PVOID], PVOID),
     (user32.CloseClipboard, [], BOOL),
     (gdi32.CreateFontIndirectW, [PVOID], PVOID),
     (gdi32.GetTextExtentPoint32W, [PVOID, wintypes.LPCWSTR, INT, PVOID], BOOL),
+    (gdi32.CreateSolidBrush, [DWORD], PVOID),
+    (gdi32.CreatePen, [INT, INT, DWORD], PVOID),
+    (gdi32.SelectObject, [PVOID, PVOID], PVOID),
+    (gdi32.DeleteObject, [PVOID], BOOL),
+    (gdi32.RoundRect, [PVOID, INT, INT, INT, INT, INT, INT], BOOL),
+    (gdi32.Rectangle, [PVOID, INT, INT, INT, INT], BOOL),
+    (gdi32.MoveToEx, [PVOID, INT, INT, PVOID], BOOL),
+    (gdi32.LineTo, [PVOID, INT, INT], BOOL),
+    (gdi32.SetTextColor, [PVOID, DWORD], DWORD),
+    (gdi32.SetBkColor, [PVOID, DWORD], DWORD),
+    (gdi32.SetBkMode, [PVOID, INT], INT),
+    (gdi32.GetStockObject, [INT], PVOID),
+    (user32.DrawTextW, [PVOID, wintypes.LPCWSTR, INT, PVOID, UINT], INT),
+    (user32.GetCursorPos, [PVOID], BOOL),
+    (user32.ScreenToClient, [HWND, PVOID], BOOL),
+    (user32.SetCapture, [HWND], HWND),
+    (user32.ReleaseCapture, [], BOOL),
     (kernel32.GetModuleHandleW, [wintypes.LPCWSTR], HINSTANCE),
     (kernel32.GlobalAlloc, [UINT, ctypes.c_size_t], PVOID),
     (kernel32.GlobalLock, [PVOID], PVOID),
@@ -90,10 +110,59 @@ APIS = [
     (shell32.SHBrowseForFolderW, [PVOID], PVOID),
     (shell32.SHGetPathFromIDListW, [PVOID, wintypes.LPWSTR], BOOL),
     (ole32.CoTaskMemFree, [PVOID], None),
+    (shell32.DragAcceptFiles, [HWND, BOOL], None),
+    (shell32.DragQueryFileW, [PVOID, UINT, wintypes.LPWSTR, UINT], UINT),
+    (shell32.DragFinish, [PVOID], None),
+    (user32.InvalidateRect, [HWND, PVOID, BOOL], BOOL),
+    (user32.SetWindowLongPtrW, [HWND, INT, PVOID], PVOID),
+    (user32.CallWindowProcW, [PVOID, HWND, UINT, WPARAM, LPARAM], LRESULT),
+    (user32.EnumChildWindows, [HWND, ENUMPROC, LPARAM], BOOL),
 ]
 for _fn, _args, _ret in APIS:
     _fn.argtypes = _args
     _fn.restype = _ret
+
+# GDI+：内置图片查看器绘制图片用（gdiplus.dll 随系统自带）
+gdiplus = ctypes.WinDLL('gdiplus')
+
+
+class GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [('GdiplusVersion', DWORD), ('DebugEventCallback', PVOID),
+                ('SuppressBackgroundThread', BOOL), ('SuppressExternalCodecs', BOOL)]
+
+
+gdiplus.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_size_t), PVOID, PVOID]
+gdiplus.GdiplusStartup.restype = INT
+gdiplus.GdipCreateBitmapFromFile.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(PVOID)]
+gdiplus.GdipCreateBitmapFromFile.restype = INT
+gdiplus.GdipGetImageWidth.argtypes = [PVOID, ctypes.POINTER(UINT)]
+gdiplus.GdipGetImageWidth.restype = INT
+gdiplus.GdipGetImageHeight.argtypes = [PVOID, ctypes.POINTER(UINT)]
+gdiplus.GdipGetImageHeight.restype = INT
+gdiplus.GdipCreateFromHDC.argtypes = [PVOID, ctypes.POINTER(PVOID)]
+gdiplus.GdipCreateFromHDC.restype = INT
+gdiplus.GdipGraphicsClear.argtypes = [PVOID, DWORD]
+gdiplus.GdipGraphicsClear.restype = INT
+gdiplus.GdipSetInterpolationMode.argtypes = [PVOID, INT]
+gdiplus.GdipSetInterpolationMode.restype = INT
+gdiplus.GdipDrawImageRectI.argtypes = [PVOID, PVOID, INT, INT, INT, INT]
+gdiplus.GdipDrawImageRectI.restype = INT
+gdiplus.GdipDeleteGraphics.argtypes = [PVOID]
+gdiplus.GdipDeleteGraphics.restype = INT
+gdiplus.GdipDisposeImage.argtypes = [PVOID]
+gdiplus.GdipDisposeImage.restype = INT
+
+_GDIP = {'token': ctypes.c_size_t(0), 'ready': False}
+
+
+def gdip_start():
+    """进程内只启动一次 GDI+。"""
+    if _GDIP['ready']:
+        return True
+    inp = GdiplusStartupInput(1, None, False, False)
+    st = gdiplus.GdiplusStartup(ctypes.byref(_GDIP['token']), ctypes.byref(inp), None)
+    _GDIP['ready'] = (st == 0)
+    return _GDIP['ready']
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -168,6 +237,22 @@ class NMHDR(ctypes.Structure):
     _fields_ = [('hwndFrom', HWND), ('idFrom', UINT), ('code', INT)]
 
 
+class DRAWITEMSTRUCT(ctypes.Structure):
+    _fields_ = [('CtlType', UINT), ('CtlID', UINT), ('itemID', UINT), ('itemAction', UINT),
+                ('itemState', UINT), ('hwndItem', HWND), ('hDC', PVOID), ('rcItem', RECT),
+                ('itemData', ctypes.c_size_t)]
+
+
+class NMCUSTOMDRAW(ctypes.Structure):
+    _fields_ = [('hdr', NMHDR), ('dwDrawStage', DWORD), ('hdc', PVOID), ('rc', RECT),
+                ('dwItemSpec', ctypes.c_size_t), ('uItemState', UINT), ('lItemlParam', LPARAM)]
+
+
+class LVHITTESTINFO(ctypes.Structure):
+    _fields_ = [('pt', wintypes.POINT), ('flags', UINT), ('iItem', INT),
+                ('iSubItem', INT), ('iGroup', INT), ('cGroup', UINT)]
+
+
 # ---------- 常量 ----------
 WS_OVERLAPPEDWINDOW = 0x00CF0000
 WS_VISIBLE = 0x10000000
@@ -206,6 +291,7 @@ LVM_DELETEITEM = 0x1008
 LVM_DELETEALLITEMS = 0x1009
 LVM_GETNEXTITEM = 0x100C
 LVM_SETEXTENDEDLISTVIEWSTYLE = 0x1036
+LVM_SETITEMSTATE = 0x102B
 # Unicode 版消息号；0x1005/0x1006/0x1007/0x101B/0x102E 是 ANSI 版，会导致中文乱码
 LVM_GETITEMW = 0x104B
 LVM_SETITEMW = 0x104C
@@ -216,7 +302,25 @@ LVM_SETUNICODEFORMAT = 0x2005
 LVNI_SELECTED = 0x0002
 LVIF_TEXT = 0x0001
 LVIF_PARAM = 0x0004
+LVIF_STATE = 0x0008
+LVIS_FOCUSED = 0x0001
+LVIS_SELECTED = 0x0002
 WM_CREATE = 0x0001
+WM_KILLFOCUS = 0x0008
+WM_KEYDOWN = 0x0100
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_MOUSEWHEEL = 0x020A
+WM_DROPFILES = 0x0233
+VK_ESCAPE = 0x1B
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
+GWLP_WNDPROC = -4
+# 与服务端 serve.py 的 IMAGE_EXT / VIDEO_EXT 保持一致
+IMG_NATIVE_EXT = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff'}
+IMAGE_EXT = IMG_NATIVE_EXT | {'.webp', '.heic', '.heif'}
+VIDEO_EXT = {'.mp4', '.m4v', '.mov', '.mkv', '.webm', '.avi', '.3gp', '.ts', '.flv', '.wmv'}
 WM_ERASEBKGND = 0x000A
 WM_PAINT = 0x000F
 WM_DESTROY = 0x0002
@@ -248,13 +352,72 @@ OFN_FILEMUSTEXIST = 0x00001000
 OFN_HIDEREADONLY = 0x00000004
 OFN_OVERWRITEPROMPT = 0x00000002
 
-_lf = LOGFONTW()
-_lf.lfHeight = -14
-_lf.lfWeight = 400
-_lf.lfCharSet = 1
-_lf.lfFaceName = 'Microsoft YaHei UI'
-FONT = gdi32.CreateFontIndirectW(ctypes.byref(_lf))
-BG_BRUSH = user32.GetSysColorBrush(COLOR_WINDOW)
+def rgb(r, g, b):
+    return r | (g << 8) | (b << 16)
+
+
+# 与网页端 style 变量一致的浅色主题配色
+COL_BG = rgb(243, 245, 249)          # --bg   #f3f5f9
+COL_CARD = rgb(255, 255, 255)        # --card #ffffff
+COL_CARD2 = rgb(246, 248, 251)       # --card2 #f6f8fb
+COL_LINE = rgb(228, 232, 240)        # --line #e4e8f0
+COL_TXT = rgb(20, 25, 34)            # --txt  #141922
+COL_SUB = rgb(121, 131, 154)         # --sub  #79839a
+COL_ACCENT = rgb(53, 104, 240)       # --accent #3568f0
+COL_ACCENT_DK = rgb(43, 86, 207)
+COL_ACCENT2 = rgb(233, 239, 255)     # --accent2 #e9efff
+COL_DANGER = rgb(221, 71, 71)        # --danger #dd4747
+COL_DANGER2 = rgb(253, 238, 238)     # --danger2 #fdeeee
+COL_DANGER_LINE = rgb(247, 212, 212)
+COL_ROW_ALT = rgb(250, 251, 253)
+
+SP_NORMAL = 0
+SP_DRAWITEM = 0x002B
+SP_CTLCOLORSTATIC = 0x0138
+SP_RCLICK = -5           # NM_RCLICK = NM_FIRST - 5
+SP_CUSTOMDRAW = -12
+SP_PREPAINT = 1
+SP_ITEMDRAW = 0x00010001
+SP_NEWFONT = 0x0002
+SP_NOTIFYITEMDRAW = 0x0010
+SP_SELECTED = 0x0002
+LVM_SETBKCOLOR = 0x1001
+LVM_SETTEXTCOLOR = 0x1024
+LVM_SETTEXTBKCOLOR = 0x1026
+LVM_HITTEST = 0x1012
+BS_OWNERDRAW = 0x0000000B
+ODS_SELECTED = 0x0001
+ODS_DISABLED = 0x0004
+ODT_BUTTON = 4
+DT_LEFT = 0x00000000
+DT_CENTER = 0x00000001
+DT_VCENTER = 0x00000004
+DT_SINGLELINE = 0x00000020
+DT_NOPREFIX = 0x0000800
+FOREGROUND_BLUE = 1
+TRANSPARENT = 1
+WS_POPUP = 0x80000000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+DRAW_CHROME_MARGIN = 12
+
+
+def make_font(size, weight=400):
+    lf = LOGFONTW()
+    lf.lfHeight = size
+    lf.lfWeight = weight
+    lf.lfCharSet = 1
+    lf.lfFaceName = 'Microsoft YaHei UI'
+    return gdi32.CreateFontIndirectW(ctypes.byref(lf))
+
+
+FONT = make_font(-14)
+FONT_BOLD = make_font(-14, 700)
+FONT_SMALL = make_font(-12)
+FONT_BRAND = make_font(-19, 700)
+BG_BRUSH = gdi32.CreateSolidBrush(COL_BG)
+CARD_BRUSH = gdi32.CreateSolidBrush(COL_CARD)
+B_STYLE = {}
 
 # ---------- 控件编号 ----------
 CID_NAV_FILES, CID_NAV_SHARE, CID_NAV_NOTICE, CID_NAV_CHAT, CID_NAV_DEV, CID_NAV_ABOUT, CID_NAV_ADMIN = range(20001, 20008)
@@ -305,7 +468,7 @@ OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.4')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.5')]
 
 
 def load_saved_cookie():
@@ -442,7 +605,7 @@ def detect_base(argv):
     return STATE['base']
 
 
-def api(method, path, data=None, ctype=None, binary=False):
+def api(method, path, data=None, ctype=None, binary=False, timeout=60):
     url = STATE['base'] + path
     req = urllib.request.Request(url, data=data, method=method)
     if ctype:
@@ -453,7 +616,7 @@ def api(method, path, data=None, ctype=None, binary=False):
         parts.append('psauth=' + auth)
     req.add_header('Cookie', '; '.join(parts))
     try:
-        with OPENER.open(req, timeout=60) as resp:
+        with OPENER.open(req, timeout=timeout) as resp:
             body = resp.read()
             if binary:
                 return True, body, resp.headers
@@ -479,9 +642,10 @@ def q(s):
     return urllib.parse.quote(str(s), safe='')
 
 
-def post(path, **kwargs):
-    return api('POST', path, data=urllib.parse.urlencode(kwargs).encode('utf-8'),
-               ctype='application/x-www-form-urlencoded')
+def post(_path, **kwargs):
+    # 服务端 query() 只解析网址参数与 JSON 请求体，表单编码会被忽略，故统一发 JSON
+    return api('POST', _path, data=json.dumps(kwargs, ensure_ascii=False).encode('utf-8'),
+               ctype='application/json')
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -501,7 +665,7 @@ def login_flow(owner):
         req = urllib.request.Request(
             STATE['base'] + '/login', data=body, method='POST',
             headers={'Content-Type': 'application/x-www-form-urlencoded',
-                     'User-Agent': 'PhoneShare-Native/8.4'})
+                     'User-Agent': 'PhoneShare-Native/8.5'})
         try:
             with op.open(req, timeout=15) as resp:
                 status = resp.status
@@ -606,14 +770,14 @@ def input_box(owner, title, prompt, default='', password=False):
     return result['value']
 
 
-def pick_files(owner):
+def pick_files(owner, filter_str=None):
     buf = ctypes.create_unicode_buffer(32768)
     ofn = OPENFILENAMEW()
     ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
     ofn.hwndOwner = owner
     ofn.lpstrFile = buf
     ofn.nMaxFile = 32768
-    ofn.lpstrFilter = '所有文件\0*.*\0'
+    ofn.lpstrFilter = filter_str or '所有文件\0*.*\0'
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY
     if not comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
         return []
@@ -655,12 +819,16 @@ def lv_send(lv, msg, wparam=0, lparam=0):
 
 
 def make_lv(parent, cid, cols):
-    lv = make_ctrl('SysListView32', '', LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
+    # 不加 LVS_SINGLESEL：支持 Ctrl / Shift 多选，供批量删除、批量下载使用
+    lv = make_ctrl('SysListView32', '', LVS_REPORT | LVS_SHOWSELALWAYS |
                    WS_BORDER | WS_TABSTOP | WS_VSCROLL, 0, 0, 400, 200, parent, cid)
     if FONT:
         user32.SendMessageW(lv, WM_SETFONT, FONT, 1)
     lv_send(lv, LVM_SETUNICODEFORMAT, 1, 0)
-    ex = LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER
+    lv_send(lv, LVM_SETBKCOLOR, 0, COL_CARD)
+    lv_send(lv, LVM_SETTEXTBKCOLOR, 0, COL_CARD)
+    lv_send(lv, LVM_SETTEXTCOLOR, 0, COL_TXT)
+    ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER      # 去掉网格线，靠隔行浅色区分
     lv_send(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex, ex)
     bufs = []
     for i, (name, width) in enumerate(cols):
@@ -708,6 +876,53 @@ def lv_selected(lv, items):
     if idx < 0 or idx >= len(items):
         return None
     return items[idx]
+
+
+def lv_selected_all(lv, items):
+    """按列表顺序返回全部选中项（Ctrl/Shift 多选）。"""
+    out = []
+    idx = -1
+    while True:
+        idx = lv_send(lv, LVM_GETNEXTITEM, idx, LVNI_SELECTED)
+        if idx < 0 or idx >= len(items):
+            break
+        out.append(items[idx])
+    return out
+
+
+def select_all_list():
+    """把当前文件列表全部条目标记为选中。"""
+    lv = user32.GetDlgItem(STATE['hwnd'], CID_LIST)
+    n = len(STATE['entries'])
+    it = LVITEMW()
+    it.mask = LVIF_STATE
+    it.stateMask = LVIS_SELECTED
+    it.state = LVIS_SELECTED
+    for i in range(n):
+        it.iItem = i
+        lv_send(lv, LVM_SETITEMSTATE, i, ctypes.byref(it))
+    if n:
+        user32.SetFocus(lv)
+    log_status('已全选 %d 项' % n)
+
+
+def lv_item_at(lv, x, y):
+    """按坐标返回列表行号（基于可见首行与行高计算，LVM_HITTEST 在部分系统上返回不可靠）。"""
+    n = int(lv_send(lv, LVM_GETITEMCOUNT, 0, 0))
+    if n <= 0 or x < 0 or y < 0:
+        return -1
+    top = int(lv_send(lv, 0x1027, 0, 0))          # LVM_GETTOPINDEX
+    if top < 0:
+        top = 0
+    if top >= n:
+        return -1
+    rc = RECT()
+    lv_send(lv, 0x100E, top, ctypes.byref(rc))    # LVM_GETITEMRECT
+    hgt = rc.bottom - rc.top
+    if hgt <= 0 or y < rc.top:
+        return -1
+    idx = top + (y - rc.top) // hgt
+    return idx if 0 <= idx < n else -1
 
 
 def fmt_time(ts):
@@ -806,13 +1021,16 @@ def selected_file():
     return lv_selected(user32.GetDlgItem(STATE['hwnd'], CID_LIST), STATE['entries'])
 
 
-def do_upload():
-    files = pick_files(STATE['hwnd'])
-    if not files:
-        return
-    target = STATE['cur'] if STATE['file_mode'] == 'files' else ''
+def selected_files():
+    return lv_selected_all(user32.GetDlgItem(STATE['hwnd'], CID_LIST), STATE['entries'])
+
+
+def upload_paths(paths, target=None):
+    """把本地文件逐个上传到服务端目录（默认当前目录），返回 (成功数, 失败数)。"""
+    if target is None:
+        target = STATE['cur'] if STATE['file_mode'] == 'files' else ''
     done, fail = 0, 0
-    for fp in files:
+    for fp in paths:
         name = os.path.basename(fp)
         log_status('上传中：%s' % name)
         try:
@@ -829,54 +1047,118 @@ def do_upload():
         else:
             fail += 1
             show_error('上传失败：%s' % name, obj)
+    return done, fail
+
+
+def do_upload():
+    files = pick_files(STATE['hwnd'])
+    if not files:
+        return
+    done, fail = upload_paths(files)
     if STATE['file_mode'] == 'files':
         load_dir(STATE['cur'])
     log_status('上传完成：成功 %d 个，失败 %d 个' % (done, fail))
 
 
-def do_download(open_with=False):
-    e = selected_file()
-    if not e or e.get('type') == 'dir':
-        msgbox('请先选中一个文件', TITLE, MB_OK | MB_ICONWARNING)
-        return
-    rel = e.get('path') or e.get('name')
+def fetch_pack(paths):
+    """向服务端申请下载：单个文件直下，多个文件自动打成 ZIP。返回 (文件名, 内容) 或 (None, None)。"""
     ok, obj, _ = api('POST', '/api/download',
-                     data=json.dumps({'paths': [rel]}).encode('utf-8'),
-                     ctype='application/json')
+                     data=json.dumps({'paths': paths}).encode('utf-8'),
+                     ctype='application/json', timeout=300)
     if not ok or not obj.get('ok'):
-        show_error('获取下载地址失败', obj)
-        return
+        show_error('准备下载失败', obj)
+        return None, None
     url = obj.get('url', '')
-    name = obj.get('name') or os.path.basename(rel)
+    if not url:
+        show_error('准备下载失败', {'error': '服务端未返回下载地址'})
+        return None, None
+    name = obj.get('name') or os.path.basename(paths[0])
     log_status('下载中：%s' % name)
-    ok2, body, _ = api('GET', url, binary=True)
+    ok2, body, _ = api('GET', url, binary=True, timeout=600)
     if not ok2:
         show_error('下载失败', {'error': str(body)})
+        return None, None
+    return name, body
+
+
+def collect_file_paths(entries):
+    """把列表条目展开成可下载的文件相对路径（文件夹递归展开）。"""
+    out = []
+    for e in entries:
+        p = e.get('path') or e.get('name') or ''
+        if not p:
+            continue
+        if e.get('type') != 'dir':
+            out.append(p)
+            continue
+        stack = [p]
+        while stack and len(out) < 5000:
+            cur = stack.pop()
+            ok, obj, _ = api('GET', '/api/list?path=' + q(cur))
+            if not ok or not obj.get('ok'):
+                continue
+            for sub in obj.get('entries', []):
+                sp = sub.get('path') or ''
+                if not sp:
+                    continue
+                if sub.get('type') == 'dir':
+                    stack.append(sp)
+                else:
+                    out.append(sp)
+    return out
+
+
+def do_download(open_with=False):
+    es = selected_files()
+    if not es:
+        msgbox('请先选中至少一个文件', TITLE, MB_OK | MB_ICONWARNING)
         return
     if open_with:
+        e = es[0]
+        name = e.get('name', '')
+        if e.get('type') == 'dir':
+            msgbox('请先进入文件夹，再打开其中的文件', TITLE, MB_OK | MB_ICONWARNING)
+            return
+        if os.path.splitext(name)[1].lower() in IMG_NATIVE_EXT:
+            open_image_viewer(e)      # 图片走内置查看器，可左右连续浏览
+            return
+        name, body = fetch_pack([e.get('path') or name])
+        if name is None:
+            return
         preview = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
         os.makedirs(preview, exist_ok=True)
         local = os.path.join(preview, name)
-    else:
-        folder = pick_dir(STATE['hwnd'], '选择保存位置')
-        if not folder:
+        try:
+            with open(local, 'wb') as f:
+                f.write(body)
+        except OSError as ex:
+            msgbox('保存文件失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
             return
-        local = os.path.join(folder, name)
-    try:
-        with open(local, 'wb') as f:
-            f.write(body)
-    except OSError as ex:
-        msgbox('保存文件失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
-        return
-    if open_with:
         try:
             os.startfile(local)
         except OSError as ex:
             msgbox('无法用系统程序打开：%s\n文件已保存到：%s' % (ex, local),
                    TITLE, MB_OK | MB_ICONWARNING)
         log_status('已用系统程序打开：%s' % name)
-    else:
+        return
+    if len(es) == 1 and es[0].get('type') != 'dir':
+        e = es[0]
+        name, body = fetch_pack([e.get('path') or e.get('name', '')])
+        if name is None:
+            return
+        folder = pick_dir(STATE['hwnd'], '选择保存位置')
+        if not folder:
+            return
+        local = os.path.join(folder, name)
+        try:
+            with open(local, 'wb') as f:
+                f.write(body)
+        except OSError as ex:
+            msgbox('保存文件失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+            return
         log_status('已保存：%s' % local)
+        return
+    do_zip(es)      # 多选或选中文件夹：自动打包下载
 
 
 def do_mkdir():
@@ -900,8 +1182,7 @@ def do_rename():
     if not new_name or new_name == cur_name:
         return
     p = e.get('path') or (STATE['cur'].rstrip('/\\') + '/' + cur_name)
-    parent = p.rsplit('/', 1)[0] if '/' in p else ''
-    ok, obj, _ = post('/api/rename', path=parent, to=new_name)
+    ok, obj, _ = post('/api/rename', path=p, to=new_name)
     if not ok or not obj.get('ok'):
         show_error('重命名失败', obj)
         return
@@ -909,83 +1190,97 @@ def do_rename():
 
 
 def do_delete():
-    e = selected_file()
-    if not e:
-        msgbox('请先选中一项', TITLE, MB_OK | MB_ICONWARNING)
+    es = selected_files()
+    if not es:
+        msgbox('请先选中至少一项', TITLE, MB_OK | MB_ICONWARNING)
         return
-    name = e.get('name', '')
+    names = [e.get('name', '') for e in es]
+    shown = '\n'.join(names[:10]) + ('\n……等共 %d 项' % len(names) if len(names) > 10 else '')
     ans = input_box(STATE['hwnd'], '删除确认',
-                    '删除会移入回收站。请手打「删除」两个字确认：\n%s' % name)
+                    '删除会移入回收站。请手打「删除」两个字确认：\n' + shown)
     if ans != '删除':
         return
-    rel = e.get('path') or name
-    ok, obj, _ = post('/api/delete', path=rel, confirm='删除')
-    if not ok or not obj.get('ok'):
-        show_error('删除失败', obj)
-        return
+    done, fails = 0, []
+    for e in es:
+        rel = e.get('path') or e.get('name', '')
+        ok, obj, _ = post('/api/delete', path=rel, confirm='删除')
+        if ok and obj.get('ok'):
+            done += 1
+        else:
+            fails.append('%s：%s' % (e.get('name', ''), (obj or {}).get('error', '删除失败')))
     load_dir(STATE['cur'])
+    log_status('已移入回收站 %d 项%s' % (done, '，失败 %d 项' % len(fails) if fails else ''))
+    if fails:
+        msgbox('\n'.join(fails[:10]), TITLE, MB_OK | MB_ICONWARNING)
 
 
 def do_restore():
-    e = selected_file()
-    if not e:
-        msgbox('请先选中一项', TITLE, MB_OK | MB_ICONWARNING)
+    es = selected_files()
+    if not es:
+        msgbox('请先选中至少一项', TITLE, MB_OK | MB_ICONWARNING)
         return
-    ok, obj, _ = post('/api/restore', id=e.get('id', ''))
-    if not ok or not obj.get('ok'):
-        show_error('还原失败', obj)
-        return
+    done, fails = 0, []
+    for e in es:
+        ok, obj, _ = post('/api/restore', id=e.get('id', ''))
+        if ok and obj.get('ok'):
+            done += 1
+        else:
+            fails.append('%s：%s' % (e.get('name', ''), (obj or {}).get('error', '还原失败')))
     load_deleted()
-    log_status('已还原：%s' % obj.get('restored', ''))
+    log_status('已还原 %d 项%s' % (done, '，失败 %d 项' % len(fails) if fails else ''))
+    if fails:
+        msgbox('\n'.join(fails[:10]), TITLE, MB_OK | MB_ICONWARNING)
 
 
 def do_purge():
-    e = selected_file()
-    if not e:
-        msgbox('请先选中一项', TITLE, MB_OK | MB_ICONWARNING)
+    es = selected_files()
+    if not es:
+        msgbox('请先选中至少一项', TITLE, MB_OK | MB_ICONWARNING)
         return
+    names = [e.get('name', '') for e in es]
+    shown = '\n'.join(names[:10]) + ('\n……等共 %d 项' % len(names) if len(names) > 10 else '')
     ans = input_box(STATE['hwnd'], '彻底删除',
-                    '彻底删除后无法恢复。请手打「删除」两个字确认：\n%s' % e.get('name', ''))
+                    '彻底删除后无法恢复。请手打「删除」两个字确认：\n' + shown)
     if ans != '删除':
         return
-    ok, obj, _ = post('/api/purge', id=e.get('id', ''), confirm='删除')
-    if not ok or not obj.get('ok'):
-        show_error('彻底删除失败', obj)
-        return
+    done, fails = 0, []
+    for e in es:
+        ok, obj, _ = post('/api/purge', id=e.get('id', ''), confirm='删除')
+        if ok and obj.get('ok'):
+            done += 1
+        else:
+            fails.append('%s：%s' % (e.get('name', ''), (obj or {}).get('error', '彻底删除失败')))
     load_deleted()
+    log_status('已彻底删除 %d 项%s' % (done, '，失败 %d 项' % len(fails) if fails else ''))
+    if fails:
+        msgbox('\n'.join(fails[:10]), TITLE, MB_OK | MB_ICONWARNING)
 
 
-def do_zip():
-    """打包当前目录下选中的项目，或当前目录全部内容。"""
-    e = selected_file()
-    target = (e.get('path') or e.get('name')) if e else STATE['cur']
-    if not target:
-        msgbox('请先进入一个文件夹', TITLE, MB_OK | MB_ICONWARNING)
+def do_zip(entries=None):
+    """打包下载：选中项优先；未选中则打包当前目录全部内容（文件夹递归展开）。"""
+    if entries is None:
+        entries = selected_files()
+    if not entries:
+        entries = list(STATE['entries'])
+    if not entries:
+        msgbox('当前目录没有可打包的内容', TITLE, MB_OK | MB_ICONWARNING)
         return
-    ok, obj, _ = api('GET', '/api/zip?path=' + q(target) + '&s=320')
-    if not ok or not obj.get('ok'):
-        show_error('打包失败', obj)
+    paths = collect_file_paths(entries)
+    if not paths:
+        msgbox('没有可打包的文件', TITLE, MB_OK | MB_ICONWARNING)
         return
-    url = obj.get('url') or obj.get('download')
-    if not url:
-        msgbox('打包未返回下载地址', TITLE, MB_OK | MB_ICONWARNING)
+    log_status('正在准备打包 %d 个文件…' % len(paths))
+    name, body = fetch_pack(paths)
+    if name is None:
         return
-    ok2, body, hdrs = api('GET', url, binary=True)
-    if not ok2:
-        show_error('下载压缩包失败', {'error': str(body)})
-        return
-    cd = hdrs.get('Content-Disposition', '') if hdrs else ''
-    name = '手机互传打包.zip'
-    if 'filename=' in cd:
-        name = cd.split('filename=', 1)[1].strip('"\'')
-    folder = pick_dir(STATE['hwnd'], '选择压缩包保存位置')
+    folder = pick_dir(STATE['hwnd'], '选择保存位置')
     if not folder:
         return
     local = os.path.join(folder, os.path.basename(name))
     try:
         with open(local, 'wb') as f:
             f.write(body)
-        log_status('打包已保存：%s' % local)
+        log_status('已保存：%s' % local)
     except OSError as ex:
         msgbox('保存失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
 
@@ -1000,6 +1295,243 @@ def do_file_double_click():
         load_dir(e.get('path') or e.get('name', ''))
     else:
         do_download(open_with=True)
+
+
+# ---------- 内置图片查看器（GDI+） ----------
+VIEWER = {'hwnd': None, 'items': [], 'idx': 0, 'bmp': None, 'w': 0, 'h': 0, 'tmp': ''}
+
+
+def viewer_release():
+    if VIEWER['bmp']:
+        try:
+            gdiplus.GdipDisposeImage(VIEWER['bmp'])
+        except Exception:
+            pass
+        VIEWER['bmp'] = None
+    VIEWER['w'] = VIEWER['h'] = 0
+    tmp = VIEWER['tmp']
+    VIEWER['tmp'] = ''
+    if tmp:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def viewer_update_title():
+    if not VIEWER['hwnd'] or not VIEWER['items']:
+        return
+    idx = VIEWER['idx']
+    name = VIEWER['items'][idx][1]
+    user32.SetWindowTextW(VIEWER['hwnd'], '图片查看 %d/%d — %s（← → 切换，Esc 关闭）'
+                          % (idx + 1, len(VIEWER['items']), name))
+
+
+def viewer_show(idx):
+    items = VIEWER['items']
+    if not items:
+        return
+    idx %= len(items)
+    VIEWER['idx'] = idx
+    rel, name = items[idx]
+    owner = VIEWER['hwnd'] or STATE['hwnd']
+    ok, body, _ = api('GET', '/file?path=' + q(rel), binary=True)
+    if not ok:
+        msgbox('读取图片失败：%s' % name, TITLE, MB_OK | MB_ICONWARNING, owner)
+        return
+    if not gdip_start():
+        msgbox('图片显示组件初始化失败', TITLE, MB_OK | MB_ICONERROR, owner)
+        return
+    tmpdir = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+    os.makedirs(tmpdir, exist_ok=True)
+    ext = os.path.splitext(name)[1].lower() or '.img'
+    tmp = os.path.join(tmpdir, 'view_%d_%d%s' % (os.getpid(), idx, ext))
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(body)
+    except OSError as ex:
+        msgbox('写入预览缓存失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING, owner)
+        return
+    pc = PVOID()
+    st = gdiplus.GdipCreateBitmapFromFile(tmp, ctypes.byref(pc))
+    if st != 0 or not pc:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        msgbox('这张图片无法内置预览：%s' % name, TITLE, MB_OK | MB_ICONWARNING, owner)
+        return
+    viewer_release()
+    VIEWER['bmp'] = pc
+    VIEWER['tmp'] = tmp
+    w, h = UINT(), UINT()
+    gdiplus.GdipGetImageWidth(pc, ctypes.byref(w))
+    gdiplus.GdipGetImageHeight(pc, ctypes.byref(h))
+    VIEWER['w'], VIEWER['h'] = w.value, h.value
+    viewer_update_title()
+    if VIEWER['hwnd']:
+        user32.InvalidateRect(VIEWER['hwnd'], None, True)
+
+
+def viewer_step(delta):
+    if len(VIEWER['items']) > 1:
+        viewer_show(VIEWER['idx'] + delta)
+
+
+@WNDPROC
+def viewer_proc(hwnd, message, wparam, lparam):
+    if message == WM_SIZE:
+        user32.InvalidateRect(hwnd, None, True)
+        return 0
+    if message == WM_PAINT:
+        ps = PAINTSTRUCT()
+        hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+        r = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(r))
+        cw, ch = r.right - r.left, r.bottom - r.top
+        g = PVOID()
+        if gdiplus.GdipCreateFromHDC(hdc, ctypes.byref(g)) == 0:
+            gdiplus.GdipGraphicsClear(g, 0xFF1E1E1E)
+            if VIEWER['bmp'] and VIEWER['w'] > 0 and VIEWER['h'] > 0 and cw > 2 and ch > 2:
+                sc = min(cw / float(VIEWER['w']), ch / float(VIEWER['h']))
+                dw = max(1, int(VIEWER['w'] * sc))
+                dh = max(1, int(VIEWER['h'] * sc))
+                gdiplus.GdipSetInterpolationMode(g, 7)      # HighQualityBicubic
+                gdiplus.GdipDrawImageRectI(g, VIEWER['bmp'],
+                                           (cw - dw) // 2, (ch - dh) // 2, dw, dh)
+            gdiplus.GdipDeleteGraphics(g)
+        else:
+            user32.FillRect(hdc, ctypes.byref(r), BG_BRUSH)
+        user32.EndPaint(hwnd, ctypes.byref(ps))
+        return 0
+    if message == WM_KEYDOWN:
+        if wparam == VK_LEFT:
+            viewer_step(-1)
+            return 0
+        if wparam == VK_RIGHT:
+            viewer_step(1)
+            return 0
+        if wparam == VK_ESCAPE:
+            user32.DestroyWindow(hwnd)
+            return 0
+    if message == WM_MOUSEWHEEL:
+        d = (wparam >> 16) & 0xFFFF
+        viewer_step(-1 if d > 0 else 1)
+        return 0
+    if message == WM_CLOSE:
+        user32.DestroyWindow(hwnd)
+        return 0
+    if message == WM_DESTROY:
+        viewer_release()
+        VIEWER['hwnd'] = None
+        return 0
+    return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+
+def open_image_viewer(entry):
+    items = []
+    cur = 0
+    for e in STATE['entries']:
+        if e.get('type') == 'dir':
+            continue
+        n = e.get('name', '')
+        if os.path.splitext(n)[1].lower() in IMG_NATIVE_EXT:
+            if e is entry:
+                cur = len(items)
+            items.append((e.get('path') or n, n))
+    if not items:
+        return
+    if not gdip_start():
+        msgbox('图片显示组件初始化失败', TITLE, MB_OK | MB_ICONERROR)
+        return
+    if not VIEWER['hwnd']:
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.hInstance = kernel32.GetModuleHandleW(None)
+        wc.lpfnWndProc = viewer_proc
+        wc.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+        wc.hbrBackground = BG_BRUSH
+        wc.lpszClassName = 'PhoneShareImageView'
+        wc.hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_APPLICATION))
+        user32.RegisterClassExW(ctypes.byref(wc))
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        w, h = min(1100, max(560, sw - 240)), min(760, max(420, sh - 200))
+        x, y = (sw - w) // 2, (sh - h) // 2
+        hv = user32.CreateWindowExW(0, 'PhoneShareImageView', '图片查看',
+                                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                    x, y, w, h, STATE['hwnd'], None, wc.hInstance, None)
+        if not hv:
+            msgbox('创建图片查看窗口失败', TITLE, MB_OK | MB_ICONERROR)
+            return
+        VIEWER['hwnd'] = hv
+        user32.ShowWindow(hv, SW_SHOW)
+        user32.SetForegroundWindow(hv)
+        user32.SetFocus(hv)
+    VIEWER['items'] = items
+    viewer_show(cur)
+
+
+# ---------- 拖拽上传 ----------
+_DROP_PROCS = []
+
+
+def do_drop_files(hdrop):
+    count = int(shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0))
+    files, dirs = [], 0
+    for i in range(count):
+        buf = ctypes.create_unicode_buffer(1024)
+        shell32.DragQueryFileW(hdrop, i, buf, 1024)
+        p = buf.value
+        if os.path.isfile(p):
+            files.append(p)
+        elif os.path.isdir(p):
+            dirs += 1
+    shell32.DragFinish(hdrop)
+    if not files:
+        if dirs:
+            msgbox('暂不支持直接拖入文件夹，请打开文件夹后拖入其中的文件',
+                   TITLE, MB_OK | MB_ICONINFORMATION)
+        return
+    done, fail = upload_paths(files)
+    if STATE['file_mode'] == 'files':
+        load_dir(STATE['cur'])
+    extra = '；忽略了 %d 个文件夹' % dirs if dirs else ''
+    log_status('拖拽上传完成：成功 %d 个，失败 %d 个%s' % (done, fail, extra))
+
+
+def enable_drop(hwnd):
+    """让窗口或控件接受拖入的文件；子控件挂子类过程转发 WM_DROPFILES。"""
+    if hwnd != STATE['hwnd']:
+        holder = {'old': None}
+
+        @WNDPROC
+        def proc(h, m, w, l):
+            if m == WM_DROPFILES:
+                try:
+                    do_drop_files(w)
+                except Exception as ex:
+                    msgbox('拖拽上传出错：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+                return 0
+            return user32.CallWindowProcW(holder['old'], h, m, w, l)
+
+        holder['old'] = user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
+                                                 ctypes.cast(proc, PVOID))
+        _DROP_PROCS.append(proc)
+    shell32.DragAcceptFiles(hwnd, True)
+
+
+def enable_drop_tree(hwnd):
+    enable_drop(hwnd)
+    children = []
+
+    @ENUMPROC
+    def cb(h, l):
+        children.append(h)
+        return True
+
+    user32.EnumChildWindows(hwnd, cb, 0)
+    for ch in children:
+        enable_drop(ch)
 
 
 # ---------- 分享视图 ----------
@@ -1142,6 +1674,16 @@ def load_chat():
         user32.SendMessageW(glb, LB_ADDSTRING, 0, ctypes.c_wchar_p('%s（%d/%d 人）'
                             % (g.get('name', ''), g.get('count', 0), g.get('max', 50))))
         user32.SendMessageW(glb, LB_SETITEMDATA, i, i)
+    # 当前范围没有消息时，自动切到第一个有消息的范围，避免看起来空白
+    codes = [code for code, _ in STATE['scope_names']]
+    if STATE.get('scope') not in codes:
+        STATE['scope'] = ''
+    if not any(m.get('scope', '') == STATE['scope'] for m in STATE['chats']):
+        for i, (code, label) in enumerate(STATE['scope_names']):
+            if any(m.get('scope', '') == code for m in STATE['chats']):
+                STATE['scope'] = code
+                user32.SendMessageW(lb, LB_SETCURSEL, i, 0)
+                break
     render_chat_msgs()
     log_status('消息 %d 条 · 群组 %d 个' % (len(STATE['chats']), len(STATE['groups'])))
 
@@ -1160,7 +1702,8 @@ def render_chat_msgs():
         text = m.get('text', '')
         att = m.get('file') or {}
         if att.get('name'):
-            text += ('\r\n[附件] ' + str(att.get('name')))
+            tag = '图片' if att.get('kind') == 'image' else ('视频' if att.get('kind') == 'video' else '附件')
+            text += ('\r\n[' + tag + '] ' + str(att.get('name')))
         lines.append('[%s] %s：%s' % (fmt_time(m.get('t')), m.get('name', '未知'), text))
     set_edit_text(CID_C_MSG, '\r\n'.join(lines))
 
@@ -1185,6 +1728,55 @@ def chat_send():
         return
     set_text(STATE['hwnd'], '', CID_C_INPUT)
     load_chat()
+
+
+def chat_send_media():
+    """向当前选中的群发送图片或视频：先上传到群文件夹，再发带附件的消息。"""
+    scope = STATE.get('scope', '')
+    if not scope.startswith('g'):
+        msgbox('请先在左侧「消息范围」里选择一个群，再发送图片或视频', TITLE, MB_OK | MB_ICONWARNING)
+        return
+    gid = scope[1:]
+    grp = next((g for g in STATE['groups'] if g.get('id') == gid), None)
+    if not grp or not grp.get('dir'):
+        msgbox('群文件夹不存在，请刷新后重试', TITLE, MB_OK | MB_ICONWARNING)
+        return
+    files = pick_files(STATE['hwnd'],
+                       '图片和视频\0*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.heic;*.heif;*.tif;*.tiff;'
+                       '*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.3gp;*.ts;*.flv;*.wmv\0所有文件\0*.*\0')
+    if not files:
+        return
+    gdir = grp.get('dir', '')
+    sent = 0
+    for fp in files:
+        name = os.path.basename(fp)
+        ext = os.path.splitext(name)[1].lower()
+        kind = 'image' if ext in IMAGE_EXT else ('video' if ext in VIDEO_EXT else '')
+        if not kind:
+            msgbox('只能发图片和视频：%s' % name, TITLE, MB_OK | MB_ICONWARNING)
+            continue
+        try:
+            with open(fp, 'rb') as f:
+                data = f.read()
+        except OSError as e:
+            msgbox('读取文件失败：%s\n%s' % (name, e), TITLE, MB_OK | MB_ICONWARNING)
+            continue
+        log_status('上传附件：%s' % name)
+        ok, obj, _ = api('POST', '/api/upload?path=%s&name=%s&mkdir=1' % (q(gdir), q(name)),
+                         data=data, ctype='application/octet-stream')
+        if not ok or not obj.get('ok'):
+            show_error('上传失败：%s' % name, obj)
+            continue
+        att = {'path': obj.get('path') or (gdir.rstrip('/') + '/' + name),
+               'name': name, 'kind': kind}
+        ok2, obj2, _ = post('/api/msg_send', text='', scope=scope,
+                            file=json.dumps(att, ensure_ascii=False))
+        if ok2 and obj2.get('ok'):
+            sent += 1
+        else:
+            show_error('发送附件失败：%s' % name, obj2)
+    load_chat()
+    log_status('已向「%s」发送 %d 个图片/视频附件' % (grp.get('name', ''), sent))
 
 
 def chat_group_action(action):
@@ -1439,16 +2031,310 @@ def admin_diag():
         msgbox('未找到本机一键检测修复脚本', TITLE, MB_OK | MB_ICONWARNING)
 
 
+# ---------- 网页风格绘制（卡片 / 胶囊按钮 / 右键菜单） ----------
+def _fill_rect(hdc, l, t, r, b, brush):
+    rc = RECT(l, t, r, b)
+    user32.FillRect(hdc, ctypes.byref(rc), brush)
+
+
+def draw_pill(hdc, l, t, r, b, fill, border, radius=14):
+    br = gdi32.CreateSolidBrush(fill)
+    pen = gdi32.CreatePen(0, 1, border)
+    ob = gdi32.SelectObject(hdc, br)
+    op = gdi32.SelectObject(hdc, pen)
+    gdi32.RoundRect(hdc, l, t, r, b, radius, radius)
+    gdi32.SelectObject(hdc, ob)
+    gdi32.SelectObject(hdc, op)
+    gdi32.DeleteObject(br)
+    gdi32.DeleteObject(pen)
+
+
+def draw_card(hdc, l, t, r, b, radius=16):
+    draw_pill(hdc, l, t, r, b, COL_CARD, COL_LINE, radius)
+
+
+def paint_chrome(hdc, cw, ch):
+    """主窗口背景：灰底 + 左侧白色侧边栏 + 顶部工具栏卡片 + 内容卡片。"""
+    _fill_rect(hdc, 0, 0, cw, ch, BG_BRUSH)
+    cards = STATE.get('cards')
+    if not cards:
+        return
+    sb = cards['sidebar']
+    _fill_rect(hdc, 0, 0, sb[2], sb[3], CARD_BRUSH)
+    pen = gdi32.CreatePen(0, 1, COL_LINE)
+    old = gdi32.SelectObject(hdc, pen)
+    gdi32.MoveToEx(hdc, sb[2] - 1, 0, None)
+    gdi32.LineTo(hdc, sb[2] - 1, ch)
+    gdi32.SelectObject(hdc, old)
+    gdi32.DeleteObject(pen)
+    gdi32.SetBkMode(hdc, TRANSPARENT)
+    gdi32.SetTextColor(hdc, COL_TXT)
+    of = gdi32.SelectObject(hdc, FONT_BRAND)
+    user32.DrawTextW(hdc, '手机互传', -1, ctypes.byref(RECT(20, 16, sb[2] - 8, 44)),
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    gdi32.SelectObject(hdc, FONT_SMALL)
+    gdi32.SetTextColor(hdc, COL_SUB)
+    user32.DrawTextW(hdc, '桌面版 v' + VER, -1, ctypes.byref(RECT(21, 44, sb[2] - 8, 64)),
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    gdi32.SelectObject(hdc, of)
+    for key in ('toolbar', 'content'):
+        l, t, rr, b = cards[key]
+        if rr > l + 8 and b > t + 8:
+            draw_card(hdc, l, t, rr, b)
+
+
+def draw_button(dis):
+    cid = int(dis.CtlID)
+    text = get_text(dis.hwndItem)
+    r = dis.rcItem
+    hdc = dis.hDC
+    is_nav = cid in VIEW_OF_NAV
+    active = is_nav and VIEW_OF_NAV[cid] == STATE['view']
+    pressed = bool(dis.itemState & ODS_SELECTED)
+    disabled = bool(dis.itemState & ODS_DISABLED)
+    font = FONT
+    align = DT_CENTER
+    fill, border, tcol = COL_CARD, COL_LINE, COL_TXT
+    if is_nav:
+        fill, border = COL_CARD, COL_CARD
+        if active:
+            fill, border, tcol, font = COL_ACCENT2, COL_ACCENT2, COL_ACCENT, FONT_BOLD
+        elif pressed:
+            fill, border = COL_CARD2, COL_CARD2
+        align = DT_LEFT
+    else:
+        style = B_STYLE.get(cid, 'default')
+        if style == 'primary':
+            fill = COL_ACCENT_DK if pressed else COL_ACCENT
+            border = fill
+            tcol = COL_CARD
+            font = FONT_BOLD
+        elif style == 'danger':
+            fill = rgb(250, 224, 224) if pressed else COL_DANGER2
+            border = COL_DANGER_LINE
+            tcol = COL_DANGER
+        elif pressed:
+            fill, border = COL_CARD2, COL_LINE
+    if disabled:
+        tcol = COL_SUB
+    draw_pill(hdc, r.left, r.top, r.right, r.bottom, fill, border, 14)
+    if is_nav and active:
+        br = gdi32.CreateSolidBrush(COL_ACCENT)
+        _fill_rect(hdc, r.left + 1, r.top + 9, r.left + 4, r.bottom - 9, br)
+        gdi32.DeleteObject(br)
+    gdi32.SetBkMode(hdc, TRANSPARENT)
+    gdi32.SetTextColor(hdc, tcol)
+    oldf = gdi32.SelectObject(hdc, font)
+    off = 1 if pressed else 0
+    tx = r.left + (16 if align == DT_LEFT else 0) + off
+    rc = RECT(tx, r.top + off, r.right, r.bottom + off)
+    user32.DrawTextW(hdc, text, -1, ctypes.byref(rc),
+                     align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    gdi32.SelectObject(hdc, oldf)
+
+
+# ---------- 自定义右键菜单（网页风格） ----------
+MENU = {'hwnd': None, 'items': [], 'hover': -1, 'result': None, 'rows': []}
+
+
+def _menu_hit(x, y):
+    for i, row in enumerate(MENU['rows']):
+        if row[1] <= y < row[3]:
+            return i
+    return -1
+
+
+@WNDPROC
+def menu_proc(hwnd, message, wparam, lparam):
+    if message == WM_PAINT:
+        ps = PAINTSTRUCT()
+        hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+        rc = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        _fill_rect(hdc, 0, 0, rc.right, rc.bottom, CARD_BRUSH)
+        gdi32.SetBkMode(hdc, TRANSPARENT)
+        for i, (label, cb, kind) in enumerate(MENU['items']):
+            row = MENU['rows'][i]
+            if kind == 'sep':
+                pen = gdi32.CreatePen(0, 1, COL_LINE)
+                old = gdi32.SelectObject(hdc, pen)
+                gdi32.MoveToEx(hdc, 10, (row[1] + row[3]) // 2, None)
+                gdi32.LineTo(hdc, rc.right - 10, (row[1] + row[3]) // 2)
+                gdi32.SelectObject(hdc, old)
+                gdi32.DeleteObject(pen)
+                continue
+            if i == MENU['hover']:
+                hl = COL_DANGER2 if kind == 'danger' else COL_CARD2
+                br = gdi32.CreateSolidBrush(hl)
+                _fill_rect(hdc, row[0] + 4, row[1], row[2] - 4, row[3], br)
+                gdi32.DeleteObject(br)
+            gdi32.SetTextColor(hdc, COL_DANGER if kind == 'danger' else COL_TXT)
+            of = gdi32.SelectObject(hdc, FONT)
+            tr = RECT(row[0] + 16, row[1], row[2], row[3])
+            user32.DrawTextW(hdc, label, -1, ctypes.byref(tr),
+                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+            gdi32.SelectObject(hdc, of)
+        pen = gdi32.CreatePen(0, 1, COL_LINE)
+        old = gdi32.SelectObject(hdc, pen)
+        ob = gdi32.SelectObject(hdc, gdi32.GetStockObject(5))    # NULL_BRUSH
+        gdi32.Rectangle(hdc, 0, 0, rc.right, rc.bottom)
+        gdi32.SelectObject(hdc, old)
+        gdi32.SelectObject(hdc, ob)
+        gdi32.DeleteObject(pen)
+        user32.EndPaint(hwnd, ctypes.byref(ps))
+        return 0
+    if message == WM_MOUSEMOVE:
+        x = ctypes.c_short(lparam & 0xFFFF).value
+        y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+        idx = _menu_hit(x, y)
+        if idx != MENU['hover']:
+            MENU['hover'] = idx
+            user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_LBUTTONUP:
+        x = ctypes.c_short(lparam & 0xFFFF).value
+        y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+        idx = _menu_hit(x, y)
+        if 0 <= idx < len(MENU['items']) and MENU['items'][idx][2] != 'sep':
+            MENU['result'] = idx
+        user32.DestroyWindow(hwnd)
+        return 0
+    if message == WM_KEYDOWN:
+        if wparam == VK_ESCAPE:
+            user32.DestroyWindow(hwnd)
+        return 0
+    if message == WM_KILLFOCUS:
+        user32.DestroyWindow(hwnd)
+        return 0
+    if message == WM_CLOSE:
+        user32.DestroyWindow(hwnd)
+        return 0
+    if message == WM_DESTROY:
+        user32.ReleaseCapture()
+        if STATE.get('hwnd'):
+            user32.PostMessageW(STATE['hwnd'], WM_INPUT_DONE, 0, 0)
+        return 0
+    return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+
+def open_popup_menu(owner, items):
+    """弹出网页风格菜单；items 为 (文字, 回调, 类型) 列表，类型取 normal/danger/sep。"""
+    w = 0
+    for label, cb, kind in items:
+        if kind != 'sep':
+            w = max(w, sum(15 if ord(ch) > 127 else 8 for ch in label) + 48)
+    w = max(176, min(340, w))
+    pad = 6
+    rows = []
+    y = pad
+    for label, cb, kind in items:
+        hh = 9 if kind == 'sep' else 34
+        rows.append((pad, y, w - pad, y + hh))
+        y += hh
+    hgt = y + pad
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    x = min(pt.x, sw - w - 8)
+    y0 = min(pt.y, sh - hgt - 8)
+    wc = WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    wc.hInstance = kernel32.GetModuleHandleW(None)
+    wc.lpfnWndProc = menu_proc
+    wc.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+    wc.hbrBackground = CARD_BRUSH
+    wc.lpszClassName = 'PhoneShareMenu'
+    user32.RegisterClassExW(ctypes.byref(wc))
+    MENU.update(items=items, hover=-1, result=None, rows=rows)
+    hwnd = user32.CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, 'PhoneShareMenu',
+                                  '', WS_POPUP | WS_VISIBLE, x, y0, w, hgt,
+                                  owner, None, wc.hInstance, None)
+    if not hwnd:
+        return
+    MENU['hwnd'] = hwnd
+    user32.ShowWindow(hwnd, SW_SHOW)
+    user32.SetForegroundWindow(hwnd)
+    user32.SetFocus(hwnd)
+    user32.SetCapture(hwnd)
+    m = MSG()
+    while user32.IsWindow(hwnd):
+        r = user32.GetMessageW(ctypes.byref(m), None, 0, 0)
+        if r <= 0:
+            break
+        user32.TranslateMessage(ctypes.byref(m))
+        user32.DispatchMessageW(ctypes.byref(m))
+    MENU['hwnd'] = None
+    idx = MENU['result']
+    if idx is not None and 0 <= idx < len(items):
+        cb = items[idx][1]
+        if cb:
+            cb()
+
+
+def file_context_menu():
+    """文件列表右键菜单：按选中项类型与数量给出网页端等价操作。"""
+    lv = user32.GetDlgItem(STATE['hwnd'], CID_LIST)
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    user32.ScreenToClient(lv, ctypes.byref(pt))
+    hit = lv_item_at(lv, pt.x, pt.y)
+    entries = STATE['entries']
+    if 0 <= hit < len(entries):
+        sel = lv_selected_all(lv, entries)
+        if entries[hit] not in sel:
+            st = LVITEMW()
+            st.mask = LVIF_STATE
+            st.stateMask = LVIS_SELECTED
+            for i in range(len(entries)):
+                st.iItem = i
+                st.state = LVIS_SELECTED if i == hit else 0
+                lv_send(lv, LVM_SETITEMSTATE, i, ctypes.byref(st))
+    sel = selected_files()
+    if STATE['file_mode'] == 'recycle':
+        if sel:
+            items = [('还原', do_restore, 'normal'),
+                     ('彻底删除', do_purge, 'danger')]
+        else:
+            items = [('刷新回收站', load_deleted, 'normal')]
+    elif hit < 0 or not sel:
+        items = [('新建文件夹', do_mkdir, 'normal'),
+                 ('上传文件', do_upload, 'normal'),
+                 ('打包下载当前目录', do_zip, 'normal'),
+                 ('全选', select_all_list, 'normal'),
+                 ('刷新', lambda: load_dir(STATE['cur']), 'normal')]
+    elif len(sel) > 1:
+        items = [('打包下载所选（%d 项）' % len(sel), do_zip, 'normal'),
+                 ('删除所选（%d 项）' % len(sel), do_delete, 'danger')]
+    else:
+        e = sel[0]
+        if e.get('type') == 'dir':
+            items = [('打开文件夹', lambda: load_dir(e.get('path') or e.get('name', '')), 'normal'),
+                     ('打包下载', do_zip, 'normal'),
+                     ('重命名', do_rename, 'normal'),
+                     ('sep', None, 'sep'),
+                     ('删除（移入回收站）', do_delete, 'danger')]
+        else:
+            items = [('打开', lambda: do_download(True), 'normal'),
+                     ('下载到…', lambda: do_download(False), 'normal'),
+                     ('打包下载', do_zip, 'normal'),
+                     ('重命名', do_rename, 'normal'),
+                     ('sep', None, 'sep'),
+                     ('删除（移入回收站）', do_delete, 'danger')]
+    open_popup_menu(STATE['hwnd'], items)
+
+
 # ---------- 控件注册与布局 ----------
 def reg(view, hwnd):
     STATE['reg'].setdefault(view, []).append(hwnd)
     return hwnd
 
 
-def btn(parent, text, cid, view):
-    h = make_ctrl('Button', text, BS_PUSHBUTTON | WS_TABSTOP, 0, 0, 80, 32, parent, cid)
+def btn(parent, text, cid, view, style='default'):
+    h = make_ctrl('Button', text, BS_OWNERDRAW | WS_TABSTOP, 0, 0, 80, 32, parent, cid)
     if FONT:
         user32.SendMessageW(h, WM_SETFONT, FONT, 1)
+    if view != 'nav':
+        B_STYLE[cid] = style
     return reg(view, h)
 
 
@@ -1471,39 +2357,44 @@ def button_width(text, pad=26, min_w=72):
 
 
 def create_views(hwnd):
-    # 顶部导航
+    # 左侧导航（网页风格侧边栏）
     STATE['nav'] = []
     for text, cid in NAV:
         h = btn(hwnd, text, cid, 'nav')
         STATE['nav'].append((cid, h, text))
 
     # 文件视图
-    files_btns = [
-        ('上传', CID_UPLOAD), ('新建文件夹', CID_MKDIR), ('下载', CID_DOWNLOAD),
-        ('用系统程序打开', CID_OPEN), ('重命名', CID_RENAME), ('删除', CID_DELETE),
-        ('搜索', CID_SEARCH), ('回收站', CID_RECYCLE), ('上级', CID_UP),
-        ('全选', CID_ALL), ('打包下载', CID_ZIP), ('还原', CID_RESTORE),
-        ('彻底删除', CID_PURGE), ('刷新', CID_REFRESH),
-    ]
-    for text, cid in files_btns:
-        btn(hwnd, text, cid, 'files')
+    for text, cid, style in [
+            ('上传', CID_UPLOAD, 'primary'), ('新建文件夹', CID_MKDIR, 'default'),
+            ('下载', CID_DOWNLOAD, 'default'), ('用系统程序打开', CID_OPEN, 'default'),
+            ('重命名', CID_RENAME, 'default'), ('删除', CID_DELETE, 'danger'),
+            ('搜索', CID_SEARCH, 'default'), ('回收站', CID_RECYCLE, 'default'),
+            ('上级', CID_UP, 'default'), ('全选', CID_ALL, 'default'),
+            ('打包下载', CID_ZIP, 'default'), ('还原', CID_RESTORE, 'default'),
+            ('彻底删除', CID_PURGE, 'danger'), ('刷新', CID_REFRESH, 'default')]:
+        btn(hwnd, text, cid, 'files', style)
     edit(hwnd, '', CID_ADDR, 'files', ES_AUTOHSCROLL)
     STATE['list'] = reg('files', make_lv(hwnd, CID_LIST, [
-        ('名称', 360), ('类型', 90), ('大小', 120), ('修改时间', 180), ('路径', 320)]))
+        ('名称', 340), ('类型', 90), ('大小', 120), ('修改时间', 180), ('路径', 300)]))
 
     # 分享视图
-    for text, cid in [('复制公网地址', CID_S_COPY), ('保存二维码', CID_S_QR),
-                      ('设置访客口令', CID_S_GENPWD), ('复制本机地址', CID_S_COPYPWD),
-                      ('打开网页版', CID_S_WEB), ('SMB 共享开关', CID_S_SMB),
-                      ('刷新', CID_S_REFRESH)]:
-        btn(hwnd, text, cid, 'share')
+    for text, cid, style in [('复制公网地址', CID_S_COPY, 'primary'),
+                             ('保存二维码', CID_S_QR, 'default'),
+                             ('设置访客口令', CID_S_GENPWD, 'default'),
+                             ('复制本机地址', CID_S_COPYPWD, 'default'),
+                             ('打开网页版', CID_S_WEB, 'default'),
+                             ('SMB 共享开关', CID_S_SMB, 'default'),
+                             ('刷新', CID_S_REFRESH, 'default')]:
+        btn(hwnd, text, cid, 'share', style)
     edit(hwnd, '', CID_S_INFO, 'share', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
 
     # 通知视图
-    for text, cid in [('允许删除', CID_N_APPROVE), ('拒绝删除', CID_N_REJECT),
-                      ('标记已看', CID_N_SEEN), ('刷新', CID_N_REFRESH),
-                      ('清空通知', CID_N_CLEAR)]:
-        btn(hwnd, text, cid, 'notice')
+    for text, cid, style in [('允许删除', CID_N_APPROVE, 'primary'),
+                             ('拒绝删除', CID_N_REJECT, 'danger'),
+                             ('标记已看', CID_N_SEEN, 'default'),
+                             ('刷新', CID_N_REFRESH, 'default'),
+                             ('清空通知', CID_N_CLEAR, 'default')]:
+        btn(hwnd, text, cid, 'notice', style)
     label(hwnd, '系统通知', 'notice')
     STATE['notice_lv'] = reg('notice', make_lv(hwnd, CID_N_LIST, [
         ('时间', 150), ('级别', 70), ('标题', 220), ('内容', 500)]))
@@ -1512,25 +2403,34 @@ def create_views(hwnd):
         ('名称', 220), ('类型', 70), ('设备', 220), ('IP', 160), ('状态', 100), ('时间', 150)]))
 
     # 群聊视图
-    for text, cid in [('发送消息', CID_C_SEND), ('刷新', CID_C_REFRESH),
-                      ('新建群', CID_C_GRPADD), ('重命名群', CID_C_GRPRENAME),
-                      ('解散群', CID_C_GRPDEL), ('加群成员', CID_C_MEMADD),
-                      ('清空消息', CID_C_CLEAR)]:
-        btn(hwnd, text, cid, 'chat')
+    for text, cid, style in [('发送消息', CID_C_SEND, 'primary'),
+                             ('发送图片/视频', CID_C_IMG, 'default'),
+                             ('刷新', CID_C_REFRESH, 'default'),
+                             ('新建群', CID_C_GRPADD, 'default'),
+                             ('重命名群', CID_C_GRPRENAME, 'default'),
+                             ('解散群', CID_C_GRPDEL, 'danger'),
+                             ('加群成员', CID_C_MEMADD, 'default'),
+                             ('清空消息', CID_C_CLEAR, 'danger')]:
+        btn(hwnd, text, cid, 'chat', style)
     label(hwnd, '消息范围', 'chat')
-    reg('chat', make_ctrl('ListBox', '', LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
-                          0, 0, 180, 100, hwnd, CID_C_SCOPE))
-    reg('chat', make_ctrl('ListBox', '', LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
-                          0, 0, 180, 100, hwnd, CID_C_GROUPS))
+    for cid in (CID_C_SCOPE, CID_C_GROUPS):
+        lb = reg('chat', make_ctrl('ListBox', '', LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
+                                   0, 0, 180, 100, hwnd, cid))
+        if FONT:
+            user32.SendMessageW(lb, WM_SETFONT, FONT, 1)
     edit(hwnd, '', CID_C_MSG, 'chat', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
     edit(hwnd, '', CID_C_INPUT, 'chat', ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL)
 
     # 设备视图
-    for text, cid in [('允许设备', CID_D_APPROVE), ('拒绝设备', CID_D_DENY),
-                      ('设备备注', CID_D_NOTE), ('固定/取消固定', CID_D_PIN),
-                      ('严格模式', CID_D_STRICT), ('解封 IP', CID_D_UNBAN),
-                      ('封禁 IP', CID_D_BAN), ('刷新', CID_D_REFRESH)]:
-        btn(hwnd, text, cid, 'devices')
+    for text, cid, style in [('允许设备', CID_D_APPROVE, 'primary'),
+                             ('拒绝设备', CID_D_DENY, 'danger'),
+                             ('设备备注', CID_D_NOTE, 'default'),
+                             ('固定/取消固定', CID_D_PIN, 'default'),
+                             ('严格模式', CID_D_STRICT, 'default'),
+                             ('解封 IP', CID_D_UNBAN, 'default'),
+                             ('封禁 IP', CID_D_BAN, 'danger'),
+                             ('刷新', CID_D_REFRESH, 'default')]:
+        btn(hwnd, text, cid, 'devices', style)
     label(hwnd, '已连接设备', 'devices')
     STATE['dev_lv'] = reg('devices', make_lv(hwnd, CID_D_LIST, [
         ('备注', 160), ('设备', 200), ('IP', 180), ('状态', 100),
@@ -1539,24 +2439,34 @@ def create_views(hwnd):
     STATE['ban_lv'] = reg('devices', make_lv(hwnd, CID_D_BANS, [('IP', 300), ('到期/剩余', 200)]))
 
     # 版本更新视图
-    for text, cid in [('刷新', CID_A_USAGE), ('打开项目主页', CID_A_HOME),
-                      ('检查更新', CID_A_CHECK)]:
-        btn(hwnd, text, cid, 'about')
+    for text, cid, style in [('刷新', CID_A_USAGE, 'default'),
+                             ('打开项目主页', CID_A_HOME, 'primary'),
+                             ('检查更新', CID_A_CHECK, 'default')]:
+        btn(hwnd, text, cid, 'about', style)
     edit(hwnd, '', CID_A_INFO, 'about', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
 
     # 后台设置视图
-    for text, cid in [('修改管理员口令', CID_M_PW), ('修改访客口令', CID_M_GUEST),
-                      ('安全策略', CID_M_BANCFG), ('锁定私人空间', CID_M_LOCK),
-                      ('解锁私人空间', CID_M_UNLOCK), ('清理缓存', CID_M_CACHE),
-                      ('一键检测修复', CID_M_DIAG), ('刷新', CID_M_REFRESH)]:
-        btn(hwnd, text, cid, 'admin')
+    for text, cid, style in [('修改管理员口令', CID_M_PW, 'primary'),
+                             ('修改访客口令', CID_M_GUEST, 'default'),
+                             ('安全策略', CID_M_BANCFG, 'default'),
+                             ('锁定私人空间', CID_M_LOCK, 'default'),
+                             ('解锁私人空间', CID_M_UNLOCK, 'default'),
+                             ('清理缓存', CID_M_CACHE, 'default'),
+                             ('一键检测修复', CID_M_DIAG, 'primary'),
+                             ('刷新', CID_M_REFRESH, 'default')]:
+        btn(hwnd, text, cid, 'admin', style)
     edit(hwnd, '', CID_M_INFO, 'admin', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
 
     # 公共状态栏
     st = make_ctrl('Static', '准备就绪', SS_LEFT, 10, 600, 1200, 24, hwnd, CID_STATUS)
     if FONT:
-        user32.SendMessageW(st, WM_SETFONT, FONT, 1)
+        user32.SendMessageW(st, WM_SETFONT, FONT_SMALL, 1)
     STATE['status_hwnd'] = st
+
+
+SB_W = 204            # 侧边栏宽（对齐网页 --navw）
+BTN_H = 36
+BTN_GAP = 6
 
 
 def relayout(hwnd):
@@ -1564,103 +2474,103 @@ def relayout(hwnd):
     if not user32.GetClientRect(hwnd, ctypes.byref(r)):
         return
     cw, ch = r.right - r.left, r.bottom - r.top
-    if cw < 400 or ch < 260:
+    if cw < 520 or ch < 320:
         return
-    # 导航栏
-    x, y = 10, 10
+    # 侧边栏导航（竖排）
+    ny = 86
     for cid, h, text in STATE['nav']:
-        bw = button_width(text, 30, 90)
-        if x + bw > cw - 10:
-            break
-        user32.MoveWindow(h, x, y, bw, 34, True)
-        x += bw + 6
-    nav_bottom = 52
-
+        user32.MoveWindow(h, 10, ny, SB_W - 20, 40, True)
+        ny += 44
     view = STATE['view']
-    # 工具栏：仅排列当前视图可见按钮
-    x, y = 10, nav_bottom
-    toolbar_h = 40
+    # 工具栏：排列当前视图可见按钮，超宽自动换行
+    bx, by = SB_W + 22, 22
+    wrap_x = SB_W + 22
+    row_right = cw - 12 - 16
+    rows = 1
     for h in STATE['reg'].get(view, []):
-        cls = ctypes.create_unicode_buffer(64)
-        user32.GetClassNameW(h, cls, 64)
-        if cls.value != 'Button' or not user32.IsWindowVisible(h):
+        if get_class(h) != 'Button' or not user32.IsWindowVisible(h):
             continue
         txt = get_text(h)
-        bw = button_width(txt, 24, 72)
-        if x + bw > cw - 10 and x > 10:
-            x = 10
-            y += 38
-            toolbar_h += 38
-        user32.MoveWindow(h, x, y, bw, 32, True)
-        x += bw + 6
-    top = nav_bottom + toolbar_h + 2
-    bottom = ch - 34
-    height = max(80, bottom - top)
-    width = max(200, cw - 20)
-    inner = max(200, cw - 20)
+        bw = button_width(txt, 30, 78)
+        if bx + bw > row_right and bx > wrap_x:
+            bx = wrap_x
+            by += BTN_H + BTN_GAP
+            rows += 1
+        user32.MoveWindow(h, bx, by, bw, BTN_H, True)
+        bx += bw + BTN_GAP
+    toolbar_bottom = by + BTN_H + 14
+    content_top = toolbar_bottom + 10
+    content_bottom = ch - 40
+    left = SB_W + 24
+    inner = max(220, cw - left - 24)
+    top = content_top + 16
+    height = max(80, content_bottom - 16 - top)
+    STATE['cards'] = {
+        'sidebar': (0, 0, SB_W, ch),
+        'toolbar': (SB_W + 10, 12, cw - 12, toolbar_bottom),
+        'content': (SB_W + 10, content_top, cw - 12, content_bottom),
+    }
     for h in STATE['reg'].get(view, []):
-        cls = ctypes.create_unicode_buffer(64)
-        user32.GetClassNameW(h, cls, 64)
+        cls = get_class(h)
         cid = user32.GetDlgCtrlID(h)
-        if cls.value == 'Button':
+        if cls == 'Button':
             continue
         if view == 'files':
             if cid == CID_ADDR:
-                user32.MoveWindow(h, 10, top, inner, 28, True)
+                user32.MoveWindow(h, left, top, inner, 30, True)
             elif cid == CID_LIST:
-                user32.MoveWindow(h, 10, top + 36, inner, max(80, height - 36), True)
+                user32.MoveWindow(h, left, top + 40, inner, max(80, height - 40), True)
         elif view == 'share':
             if cid == CID_S_INFO:
-                user32.MoveWindow(h, 10, top, inner, height, True)
+                user32.MoveWindow(h, left, top, inner, height, True)
         elif view == 'notice':
-            if cls.value == 'Static':
-                # 两个 Static 按顺序分别是「系统通知」「访客删除申请」
+            if cls == 'Static':
                 all_st = [x for x in STATE['reg']['notice'] if get_class(x) == 'Static']
                 pos = all_st.index(h) if h in all_st else 0
-                half = max(80, (height - 44) // 2)
-                user32.MoveWindow(h, 10, top + pos * (half + 24), inner, 22, True)
+                half = max(80, (height - 54) // 2)
+                user32.MoveWindow(h, left, top + pos * (half + 32), inner, 24, True)
             elif cid == CID_N_LIST:
-                half = max(80, (height - 44) // 2)
-                user32.MoveWindow(h, 10, top + 24, inner, half, True)
+                half = max(80, (height - 54) // 2)
+                user32.MoveWindow(h, left, top + 28, inner, half, True)
             elif cid == CID_N_DELREQ:
-                half = max(80, (height - 44) // 2)
-                user32.MoveWindow(h, 10, top + 24 + half + 24, inner, half, True)
+                half = max(80, (height - 54) // 2)
+                user32.MoveWindow(h, left, top + 28 + half + 32, inner, half, True)
         elif view == 'chat':
-            left_w = 180
-            right_w = 180
-            mid_w = max(180, inner - left_w - right_w - 16)
-            if cls.value == 'Static':
+            left_w, right_w = 188, 188
+            mid_w = max(200, inner - left_w - right_w - 20)
+            if cls == 'Static':
                 all_st = [x for x in STATE['reg']['chat'] if get_class(x) == 'Static']
                 pos = all_st.index(h) if h in all_st else 0
-                user32.MoveWindow(h, 10 + pos * (left_w + 8 + mid_w + 8), top,
-                                  left_w if pos == 0 else right_w, 22, True)
+                user32.MoveWindow(h, left + pos * (left_w + 10 + mid_w + 10), top,
+                                  left_w if pos == 0 else right_w, 24, True)
             elif cid == CID_C_SCOPE:
-                user32.MoveWindow(h, 10, top + 24, left_w, max(80, height - 110), True)
+                user32.MoveWindow(h, left, top + 28, left_w, max(80, height - 116), True)
             elif cid == CID_C_MSG:
-                user32.MoveWindow(h, 10 + left_w + 8, top + 24, mid_w, max(80, height - 110), True)
+                user32.MoveWindow(h, left + left_w + 10, top + 28, mid_w,
+                                  max(80, height - 116), True)
             elif cid == CID_C_GROUPS:
-                user32.MoveWindow(h, 10 + left_w + 8 + mid_w + 8, top + 24,
-                                  right_w, max(80, height - 110), True)
+                user32.MoveWindow(h, left + left_w + 10 + mid_w + 10, top + 28,
+                                  right_w, max(80, height - 116), True)
             elif cid == CID_C_INPUT:
-                user32.MoveWindow(h, 10, top + 24 + max(80, height - 110) + 6,
+                user32.MoveWindow(h, left, top + 28 + max(80, height - 116) + 8,
                                   inner, 72, True)
         elif view == 'devices':
-            if cls.value == 'Static':
+            if cls == 'Static':
                 all_st = [x for x in STATE['reg']['devices'] if get_class(x) == 'Static']
                 pos = all_st.index(h) if h in all_st else 0
-                half = max(80, (height - 44) // 2)
-                user32.MoveWindow(h, 10, top + pos * (half + 24), inner, 22, True)
+                half = max(80, (height - 54) // 2)
+                user32.MoveWindow(h, left, top + pos * (half + 32), inner, 24, True)
             elif cid == CID_D_LIST:
-                half = max(80, (height - 44) // 2)
-                user32.MoveWindow(h, 10, top + 24, inner, half, True)
+                half = max(80, (height - 54) // 2)
+                user32.MoveWindow(h, left, top + 28, inner, half, True)
             elif cid == CID_D_BANS:
-                half = max(80, (height - 44) // 2)
-                user32.MoveWindow(h, 10, top + 24 + half + 24, inner, half, True)
+                half = max(80, (height - 54) // 2)
+                user32.MoveWindow(h, left, top + 28 + half + 32, inner, half, True)
         elif view in ('about', 'admin'):
             cid_edit = CID_A_INFO if view == 'about' else CID_M_INFO
             if cid == cid_edit:
-                user32.MoveWindow(h, 10, top, inner, height, True)
-    user32.MoveWindow(STATE['status_hwnd'], 10, ch - 30, inner, 24, True)
+                user32.MoveWindow(h, left, top, inner, height, True)
+    user32.MoveWindow(STATE['status_hwnd'], SB_W + 14, ch - 32, cw - SB_W - 28, 24, True)
 
 
 def get_class(hwnd):
@@ -1678,12 +2588,12 @@ def switch_view(view, load=True):
         for h in hs:
             user32.ShowWindow(h, SW_SHOW if name == view else SW_HIDE)
     for cid, h, text in STATE['nav']:
-        set_text(h, '【%s】' % text if view == {'文件': 'files', '分享': 'share', '通知': 'notice',
-                                        '群聊': 'chat', '设备': 'devices', '版本更新': 'about',
-                                        '后台设置': 'admin'}[text] else text)
+        set_text(h, text)
+        user32.InvalidateRect(h, None, True)
     if view == 'files':
         update_file_toolbar()
     relayout(STATE['hwnd'])
+    user32.InvalidateRect(STATE['hwnd'], None, True)
     if not load:
         return
     loader = {'files': lambda: load_dir(STATE['cur']),
@@ -1720,9 +2630,33 @@ def main_proc(hwnd, message, wparam, lparam):
     if message == WM_PAINT:
         ps = PAINTSTRUCT()
         hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
-        user32.FillRect(hdc, ctypes.byref(ps.rcPaint), BG_BRUSH)
+        r = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(r))
+        try:
+            paint_chrome(hdc, r.right - r.left, r.bottom - r.top)
+        except Exception:
+            user32.FillRect(hdc, ctypes.byref(ps.rcPaint), BG_BRUSH)
         user32.EndPaint(hwnd, ctypes.byref(ps))
         return 0
+
+    if message == SP_DRAWITEM:
+        try:
+            dis = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
+            if dis.CtlType == ODT_BUTTON:
+                draw_button(dis)
+        except Exception as ex:
+            log_status('绘制按钮出错：%s' % ex)
+        return 1
+
+    if message == SP_CTLCOLORSTATIC:
+        hdc = wparam
+        if lparam == STATE.get('status_hwnd'):
+            gdi32.SetTextColor(hdc, COL_SUB)
+            gdi32.SetBkColor(hdc, COL_BG)
+            return BG_BRUSH
+        gdi32.SetTextColor(hdc, COL_TXT)
+        gdi32.SetBkColor(hdc, COL_CARD)
+        return CARD_BRUSH
 
     if message == WM_COMMAND:
         cid = wparam & 0xFFFF
@@ -1738,7 +2672,7 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_UP: lambda: load_dir(STATE['cur'].rsplit('/', 1)[0] if '/' in STATE['cur'] else ''),
             CID_RESTORE: do_restore, CID_PURGE: do_purge, CID_ZIP: do_zip,
             CID_REFRESH: lambda: load_deleted() if STATE['file_mode'] == 'recycle' else load_dir(STATE['cur']),
-            CID_ALL: lambda: log_status('请按住 Shift 多选，或点击「打包下载」处理当前目录'),
+            CID_ALL: select_all_list,
             CID_S_COPY: share_copy_addr, CID_S_QR: share_save_qr,
             CID_S_GENPWD: share_generate_pwd, CID_S_COPYPWD: share_copy_pwd,
             CID_S_WEB: lambda: os.startfile(STATE['base'] + '/'),
@@ -1752,6 +2686,7 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_C_GRPRENAME: lambda: chat_group_action('rename'),
             CID_C_GRPDEL: lambda: chat_group_action('del'),
             CID_C_MEMADD: lambda: chat_group_action('member'),
+            CID_C_IMG: chat_send_media,
             CID_C_CLEAR: chat_clear,
             CID_D_APPROVE: lambda: device_action('approve'),
             CID_D_DENY: lambda: device_action('remove'),
@@ -1783,17 +2718,47 @@ def main_proc(hwnd, message, wparam, lparam):
             return 0
         return 0
 
+    if message == WM_DROPFILES:
+        try:
+            do_drop_files(wparam)
+        except Exception as ex:
+            msgbox('拖拽上传出错：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+        return 0
+
     if message == WM_NOTIFY:
         try:
             hdr = ctypes.cast(lparam, ctypes.POINTER(NMHDR)).contents
         except Exception:
+            return 0
+        if hdr.code == SP_CUSTOMDRAW and hdr.idFrom in (
+                CID_LIST, CID_N_LIST, CID_N_DELREQ, CID_D_LIST, CID_D_BANS):
+            try:
+                cd = ctypes.cast(lparam, ctypes.POINTER(NMCUSTOMDRAW)).contents
+                if cd.dwDrawStage == SP_PREPAINT:
+                    return SP_NOTIFYITEMDRAW
+                if cd.dwDrawStage == SP_ITEMDRAW:
+                    if cd.uItemState & SP_SELECTED:
+                        gdi32.SetTextColor(cd.hdc, COL_ACCENT)
+                        gdi32.SetBkColor(cd.hdc, COL_ACCENT2)
+                    else:
+                        gdi32.SetTextColor(cd.hdc, COL_TXT)
+                        gdi32.SetBkColor(cd.hdc, COL_ROW_ALT if int(cd.dwItemSpec) % 2 else COL_CARD)
+                    return SP_NEWFONT
+            except Exception:
+                pass
+            return 0
+        if hdr.idFrom == CID_LIST and hdr.code == SP_RCLICK:
+            try:
+                file_context_menu()
+            except Exception as ex:
+                msgbox('菜单出错：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
             return 0
         if hdr.idFrom == CID_LIST and hdr.code == NM_DBLCLK:
             do_file_double_click()
             return 0
         return 0
 
-    if message in (WM_INPUT_DONE, WM_SETTINGS_DONE):
+    if message == WM_INPUT_DONE:
         return 0
 
     if message == WM_CLOSE:
@@ -1808,6 +2773,12 @@ def main_proc(hwnd, message, wparam, lparam):
 
 
 def main():
+    # 单实例：已有主窗口时直接切到前台，避免重复开窗
+    old = user32.FindWindowW('PhoneShareNativeMain', None)
+    if old:
+        user32.ShowWindow(old, SW_RESTORE)
+        user32.SetForegroundWindow(old)
+        return 0
     STATE['devid'] = load_devid()
     detect_base(sys.argv)
     wc = WNDCLASSEXW()
@@ -1815,7 +2786,7 @@ def main():
     wc.hInstance = kernel32.GetModuleHandleW(None)
     wc.lpfnWndProc = main_proc
     wc.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
-    wc.hbrBackground = user32.GetSysColorBrush(COLOR_WINDOW)
+    wc.hbrBackground = BG_BRUSH
     wc.lpszClassName = 'PhoneShareNativeMain'
     wc.hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_APPLICATION))
     user32.RegisterClassExW(ctypes.byref(wc))
@@ -1833,6 +2804,7 @@ def main():
     if not check_auth(hwnd):
         return 0
     load_dir('')
+    enable_drop_tree(hwnd)
     user32.SetForegroundWindow(hwnd)
 
     m = MSG()
