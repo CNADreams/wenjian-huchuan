@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v8.9 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v9.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
-v8.9：后台设置、分享、通知、群聊改为「每行自带操作」的卡片列表；文件磁贴新增右上角「···」操作入口，
-      顶部工具栏按选中状态显示相关动作；v8.7 起文件页为网页同款磁贴网格。
+v9.0：全套视觉资产重制——应用图标（app.ico 嵌入 exe 与窗口）、侧边栏品牌标、设置/分享/通知行的
+      GDI+ 矢量图标、群聊头像、文件夹与扩展名徽标均改为抗锯齿矢量绘制。
+v8.9：后台设置、分享、通知、群聊改为「每行自带操作」的卡片列表；文件磁贴新增右上角「···」操作入口。
 手机端与网页端继续使用 serve.py 自带界面。
 """
 
@@ -13,6 +14,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import http.cookiejar
 import json
+import math
 import os
 import sys
 import threading
@@ -23,7 +25,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '8.9'
+VER = '9.0'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -162,6 +164,319 @@ gdiplus.GdipDisposeImage.argtypes = [PVOID]
 gdiplus.GdipDisposeImage.restype = INT
 gdiplus.GdipGetImageThumbnail.argtypes = [PVOID, UINT, UINT, ctypes.POINTER(PVOID), PVOID, PVOID]
 gdiplus.GdipGetImageThumbnail.restype = INT
+
+# ---- GDI+ 矢量图标绘制接口（亚像素抗锯齿） ----
+gdiplus.GdipSetSmoothingMode.argtypes = [PVOID, INT]
+gdiplus.GdipSetSmoothingMode.restype = INT
+gdiplus.GdipCreateSolidFill.argtypes = [DWORD, ctypes.POINTER(PVOID)]
+gdiplus.GdipCreateSolidFill.restype = INT
+gdiplus.GdipDeleteBrush.argtypes = [PVOID]
+gdiplus.GdipDeleteBrush.restype = INT
+gdiplus.GdipFillRectangleI.argtypes = [PVOID, PVOID, INT, INT, INT, INT]
+gdiplus.GdipFillRectangleI.restype = INT
+gdiplus.GdipFillEllipse.argtypes = [PVOID, PVOID, ctypes.c_float, ctypes.c_float,
+                                    ctypes.c_float, ctypes.c_float]
+gdiplus.GdipFillEllipse.restype = INT
+gdiplus.GdipDrawEllipse.argtypes = [PVOID, PVOID, ctypes.c_float, ctypes.c_float,
+                                    ctypes.c_float, ctypes.c_float]
+gdiplus.GdipDrawEllipse.restype = INT
+gdiplus.GdipCreatePen1.argtypes = [DWORD, ctypes.c_float, INT, ctypes.POINTER(PVOID)]
+gdiplus.GdipCreatePen1.restype = INT
+gdiplus.GdipDeletePen.argtypes = [PVOID]
+gdiplus.GdipDeletePen.restype = INT
+gdiplus.GdipSetPenStartCap.argtypes = [PVOID, INT]
+gdiplus.GdipSetPenStartCap.restype = INT
+gdiplus.GdipSetPenEndCap.argtypes = [PVOID, INT]
+gdiplus.GdipSetPenEndCap.restype = INT
+gdiplus.GdipDrawLine.argtypes = [PVOID, PVOID] + [ctypes.c_float] * 4
+gdiplus.GdipDrawLine.restype = INT
+gdiplus.GdipDrawArc.argtypes = [PVOID, PVOID] + [ctypes.c_float] * 6
+gdiplus.GdipDrawArc.restype = INT
+gdiplus.GdipCreatePath.argtypes = [INT, ctypes.POINTER(PVOID)]
+gdiplus.GdipCreatePath.restype = INT
+gdiplus.GdipAddPathArc.argtypes = [PVOID] + [ctypes.c_float] * 6
+gdiplus.GdipAddPathArc.restype = INT
+gdiplus.GdipAddPathLine.argtypes = [PVOID] + [ctypes.c_float] * 4
+gdiplus.GdipAddPathLine.restype = INT
+gdiplus.GdipClosePathFigure.argtypes = [PVOID]
+gdiplus.GdipClosePathFigure.restype = INT
+gdiplus.GdipFillPath.argtypes = [PVOID, PVOID, PVOID]
+gdiplus.GdipFillPath.restype = INT
+gdiplus.GdipDrawPath.argtypes = [PVOID, PVOID, PVOID]
+gdiplus.GdipDrawPath.restype = INT
+gdiplus.GdipDeletePath.argtypes = [PVOID]
+gdiplus.GdipDeletePath.restype = INT
+gdiplus.GdipFillPolygonI.argtypes = [PVOID, PVOID, PVOID, INT, INT]
+gdiplus.GdipFillPolygonI.restype = INT
+
+
+class GPPOINTI(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_int), ('y', ctypes.c_int)]
+
+
+def argb(col, a=255):
+    """COLORREF(0x00BBGGRR) → GDI+ ARGB(0xAARRGGBB)：需交换红蓝通道。"""
+    r = col & 255
+    g = (col >> 8) & 255
+    b = (col >> 16) & 255
+    return (a << 24) | (r << 16) | (g << 8) | b
+
+
+def blend_col(col, target, k):
+    """把颜色 col 朝 target 混合 k（0..1），用于生成浅色底与描边。"""
+    out = 0
+    for sh in (0, 8, 16):
+        c = (col >> sh) & 255
+        t = (target >> sh) & 255
+        out |= int(round(c + (t - c) * k)) << sh
+    return out
+
+
+def gp_open(hdc):
+    """由 HDC 建 GDI+ 画布并开启抗锯齿；失败返回空指针值。"""
+    if not gdip_start():
+        return None
+    g = PVOID()
+    if gdiplus.GdipCreateFromHDC(hdc, ctypes.byref(g)) != 0 or not g:
+        return None
+    gdiplus.GdipSetSmoothingMode(g, 4)
+    return g
+
+
+def gp_brush(argb_col):
+    br = PVOID()
+    gdiplus.GdipCreateSolidFill(argb_col, ctypes.byref(br))
+    return br
+
+
+def gp_pen(argb_col, width=2.0, cap=2):
+    pen = PVOID()
+    gdiplus.GdipCreatePen1(argb_col, float(width), 0, ctypes.byref(pen))
+    if cap:
+        gdiplus.GdipSetPenStartCap(pen, cap)
+        gdiplus.GdipSetPenEndCap(pen, cap)
+    return pen
+
+
+def gp_round_rect(g, x, y, w, h, r, fill=None, border=None, bw=1.0):
+    path = PVOID()
+    gdiplus.GdipCreatePath(0, ctypes.byref(path))
+    d = float(r) * 2.0
+    gdiplus.GdipAddPathArc(path, float(x), float(y), d, d, 180.0, 90.0)
+    gdiplus.GdipAddPathArc(path, float(x + w - d), float(y), d, d, 270.0, 90.0)
+    gdiplus.GdipAddPathArc(path, float(x + w - d), float(y + h - d), d, d, 0.0, 90.0)
+    gdiplus.GdipAddPathArc(path, float(x), float(y + h - d), d, d, 90.0, 90.0)
+    gdiplus.GdipClosePathFigure(path)
+    if fill is not None:
+        br = gp_brush(fill)
+        gdiplus.GdipFillPath(g, br, path)
+        gdiplus.GdipDeleteBrush(br)
+    if border is not None:
+        pen = gp_pen(border, bw, 0)
+        gdiplus.GdipDrawPath(g, pen, path)
+        gdiplus.GdipDeletePen(pen)
+    gdiplus.GdipDeletePath(path)
+
+
+def gp_line(g, pen, x1, y1, x2, y2):
+    gdiplus.GdipDrawLine(g, pen, float(x1), float(y1), float(x2), float(y2))
+
+
+def gp_poly(g, fill_argb, pts):
+    arr = (GPPOINTI * len(pts))()
+    for i, (px, py) in enumerate(pts):
+        arr[i].x = int(round(px))
+        arr[i].y = int(round(py))
+    br = gp_brush(fill_argb)
+    gdiplus.GdipFillPolygonI(g, br, arr, len(pts), 0)
+    gdiplus.GdipDeleteBrush(br)
+
+
+def draw_glyph(g, name, col, cx, cy):
+    """在 42px 头像框内画约 20px 的线性/面性混合图标。"""
+    c = argb(col)
+    soft = argb(col, 38)
+    pen = gp_pen(c, 2.0)
+    if name == 'key':
+        gdiplus.GdipDrawEllipse(g, pen, float(cx - 9.6), float(cy - 5.0), 9.6, 9.6)
+        gp_line(g, pen, cx - 0.2, cy - 0.2, cx + 9.4, cy - 0.2)
+        gp_line(g, pen, cx + 5.4, cy - 0.2, cx + 5.4, cy + 3.6)
+        gp_line(g, pen, cx + 9.2, cy - 0.2, cx + 9.2, cy + 4.0)
+    elif name == 'user':
+        br = gp_brush(c)
+        gdiplus.GdipFillEllipse(g, br, float(cx - 4.2), float(cy - 9.2), 8.4, 8.4)
+        gdiplus.GdipDeleteBrush(br)
+        gdiplus.GdipDrawArc(g, pen, float(cx - 8.2), float(cy + 1.4), 16.4, 13.2, 180.0, 180.0)
+    elif name == 'shield':
+        pts = [(cx, cy - 9.2), (cx + 8.0, cy - 5.4), (cx + 8.0, cy + 0.6),
+               (cx, cy + 9.2), (cx - 8.0, cy + 0.6), (cx - 8.0, cy - 5.4)]
+        gp_poly(g, soft, pts)
+        for i in range(len(pts)):
+            a = pts[i]
+            b = pts[(i + 1) % len(pts)]
+            gp_line(g, pen, a[0], a[1], b[0], b[1])
+        gp_line(g, pen, cx - 3.4, cy - 0.4, cx - 0.6, cy + 2.4)
+        gp_line(g, pen, cx - 0.6, cy + 2.4, cx + 4.0, cy - 2.6)
+    elif name == 'device':
+        gp_round_rect(g, cx - 6.2, cy - 9.2, 12.4, 18.4, 3.0, None, c, 2.0)
+        br = gp_brush(c)
+        gdiplus.GdipFillEllipse(g, br, float(cx - 1.3), float(cy + 4.2), 2.6, 2.6)
+        gdiplus.GdipDeleteBrush(br)
+        gp_line(g, pen, cx - 2.4, cy - 5.8, cx + 2.4, cy - 5.8)
+    elif name == 'lock':
+        gdiplus.GdipDrawArc(g, pen, float(cx - 4.4), float(cy - 10.0), 8.8, 12.0, 180.0, 180.0)
+        gp_round_rect(g, cx - 7.2, cy - 1.0, 14.4, 10.6, 2.8, c)
+        br = gp_brush(argb(blend_col(col, 0xFFFFFF, 0.88)))
+        gdiplus.GdipFillEllipse(g, br, float(cx - 1.5), float(cy + 2.4), 3.0, 3.0)
+        gdiplus.GdipDeleteBrush(br)
+    elif name == 'image':
+        gp_round_rect(g, cx - 9.2, cy - 7.4, 18.4, 14.8, 3.2, None, c, 2.0)
+        br = gp_brush(c)
+        gdiplus.GdipFillEllipse(g, br, float(cx - 5.8), float(cy - 4.4), 3.2, 3.2)
+        gdiplus.GdipDeleteBrush(br)
+        gp_line(g, pen, cx - 7.6, cy + 4.8, cx - 2.6, cy - 0.4)
+        gp_line(g, pen, cx - 2.6, cy - 0.4, cx + 0.4, cy + 2.8)
+        gp_line(g, pen, cx + 0.4, cy + 2.8, cx + 3.0, cy + 0.4)
+        gp_line(g, pen, cx + 3.0, cy + 0.4, cx + 7.4, cy + 4.8)
+    elif name == 'gear':
+        gdiplus.GdipDrawEllipse(g, pen, float(cx - 4.4), float(cy - 4.4), 8.8, 8.8)
+        for i in range(8):
+            ang = math.radians(i * 45)
+            ca, sa = math.cos(ang), math.sin(ang)
+            gp_line(g, pen, cx + ca * 6.4, cy + sa * 6.4, cx + ca * 9.4, cy + sa * 9.4)
+        br = gp_brush(c)
+        gdiplus.GdipFillEllipse(g, br, float(cx - 1.6), float(cy - 1.6), 3.2, 3.2)
+        gdiplus.GdipDeleteBrush(br)
+    elif name == 'chip':
+        gp_round_rect(g, cx - 6.0, cy - 6.0, 12.0, 12.0, 2.6, soft, c, 2.0)
+        for off in (-3.2, 0.0, 3.2):
+            gp_line(g, pen, cx + off, cy - 9.2, cx + off, cy - 6.0)
+            gp_line(g, pen, cx + off, cy + 6.0, cx + off, cy + 9.2)
+            gp_line(g, pen, cx - 9.2, cy + off, cx - 6.0, cy + off)
+            gp_line(g, pen, cx + 6.0, cy + off, cx + 9.2, cy + off)
+    elif name == 'globe':
+        gdiplus.GdipDrawEllipse(g, pen, float(cx - 9.0), float(cy - 9.0), 18.0, 18.0)
+        gp_line(g, pen, cx - 9.0, cy, cx + 9.0, cy)
+        gdiplus.GdipDrawEllipse(g, pen, float(cx - 4.0), float(cy - 9.0), 8.4, 18.0)
+    elif name == 'monitor':
+        gp_round_rect(g, cx - 9.2, cy - 8.2, 18.4, 12.8, 2.8, None, c, 2.0)
+        gp_line(g, pen, cx, cy + 4.6, cx, cy + 7.8)
+        gp_line(g, pen, cx - 4.2, cy + 8.0, cx + 4.2, cy + 8.0)
+    elif name == 'qr':
+        for (qx, qy) in ((cx - 9.0, cy - 9.0), (cx + 4.0, cy - 9.0), (cx - 9.0, cy + 4.0)):
+            gp_round_rect(g, qx, qy, 5.0, 5.0, 1.2, None, c, 1.8)
+        br = gp_brush(c)
+        for (qx, qy, qw) in ((cx - 1.2, cy - 1.2, 2.6), (cx + 5.4, cy + 5.4, 2.8),
+                             (cx + 1.6, cy + 2.0, 2.0), (cx - 3.4, cy + 2.4, 2.2),
+                             (cx + 2.4, cy - 3.2, 2.2)):
+            gdiplus.GdipFillRectangleI(g, br, int(qx), int(qy), int(qw), int(qw))
+        gdiplus.GdipDeleteBrush(br)
+    elif name == 'folder':
+        gp_round_rect(g, cx - 9.2, cy - 7.6, 9.0, 5.6, 1.8, c)
+        gp_round_rect(g, cx - 9.2, cy - 4.6, 18.4, 11.8, 2.8, None, c, 2.0)
+    elif name == 'trash':
+        gp_line(g, pen, cx - 8.4, cy - 4.8, cx + 8.4, cy - 4.8)
+        gp_line(g, pen, cx - 2.4, cy - 7.4, cx + 2.4, cy - 7.4)
+        gp_line(g, pen, cx - 5.8, cy - 4.8, cx - 4.8, cy + 8.4)
+        gp_line(g, pen, cx + 5.8, cy - 4.8, cx + 4.8, cy + 8.4)
+        gp_line(g, pen, cx - 4.8, cy + 8.4, cx + 4.8, cy + 8.4)
+        gp_line(g, pen, cx - 1.8, cy - 1.4, cx - 1.4, cy + 5.0)
+        gp_line(g, pen, cx + 1.8, cy - 1.4, cx + 1.4, cy + 5.0)
+    elif name == 'bell':
+        gdiplus.GdipDrawArc(g, pen, float(cx - 6.2), float(cy - 8.4), 12.4, 14.0, 180.0, 180.0)
+        gp_line(g, pen, cx - 6.2, cy - 1.4, cx - 7.6, cy + 4.0)
+        gp_line(g, pen, cx + 6.2, cy - 1.4, cx + 7.6, cy + 4.0)
+        gp_line(g, pen, cx - 7.6, cy + 4.0, cx + 7.6, cy + 4.0)
+        gdiplus.GdipDrawArc(g, pen, float(cx - 2.2), float(cy + 4.2), 4.4, 4.6, 0.0, 180.0)
+    gdiplus.GdipDeletePen(pen)
+
+
+# 16 进制等价颜色常量（本表在模块导入期构建，不能调用后文才定义的 rgb()）
+AV_COLORS = {
+    'key': 15755317, 'user': 5938718, 'shield': 2851545,          # 蓝 / 绿 / 橙
+    'device': 15025771, 'lock': 10507460, 'image': 11046924,      # 紫 / 粉 / 青
+    'gear': 9203292, 'chip': 2851545, 'globe': 15755317,          # 灰蓝 / 橙 / 蓝
+    'monitor': 11046924, 'qr': 9203292, 'folder': 2851545,        # 青 / 灰蓝 / 橙
+    'trash': 2851545, 'bell': 15755317,
+}
+
+
+def icon_av(name):
+    """按语义名生成行图标头像规格：{'icon': 名称, 'color': 颜色}。"""
+    return {'icon': name, 'color': AV_COLORS.get(name, COL_ACCENT)}
+
+
+def draw_avatar(hdc, av, x, y, size=42):
+    """42px 行头像：矢量图标（浅色圆角底+线性图标）或文字头像（纯色圆角底+白字）。"""
+    if not av:
+        return
+    if isinstance(av, dict):
+        text, icon, col = av.get('text'), av.get('icon'), av.get('color', COL_ACCENT)
+    else:
+        text, icon, col = av[0], None, av[1]
+    r = size * 0.30
+    g = gp_open(hdc)
+    if icon:
+        if g:
+            gp_round_rect(g, x, y, size, size, r, argb(blend_col(col, 0xFFFFFF, 0.88)),
+                          argb(blend_col(col, 0xFFFFFF, 0.72)), 1.2)
+            draw_glyph(g, icon, col, x + size / 2.0, y + size / 2.0)
+            gdiplus.GdipDeleteGraphics(g)
+        else:
+            br = gdi32.CreateSolidBrush(blend_col(col, 0xFFFFFF, 0.88))
+            ob = gdi32.SelectObject(hdc, br)
+            gdi32.RoundRect(hdc, x, y, x + size, y + size, int(r * 2), int(r * 2))
+            gdi32.SelectObject(hdc, ob)
+            gdi32.DeleteObject(br)
+        return
+    if g:
+        gp_round_rect(g, x, y, size, size, r, argb(col),
+                      argb(blend_col(col, 0x000000, 0.12)), 1.2)
+        gdiplus.GdipDeleteGraphics(g)
+    else:
+        br = gdi32.CreateSolidBrush(col)
+        ob = gdi32.SelectObject(hdc, br)
+        gdi32.RoundRect(hdc, x, y, x + size, y + size, int(r * 2), int(r * 2))
+        gdi32.SelectObject(hdc, ob)
+        gdi32.DeleteObject(br)
+    gdi32.SetBkMode(hdc, TRANSPARENT)
+    gdi32.SetTextColor(hdc, COL_CARD)
+    of = gdi32.SelectObject(hdc, FONT_BOLD)
+    ar = RECT(x, y, x + size, y + size)
+    user32.DrawTextW(hdc, str(text or '')[:1], -1, ctypes.byref(ar),
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    gdi32.SelectObject(hdc, of)
+
+
+def draw_app_logo(hdc, x, y, size):
+    """品牌图标：蓝色圆角方 + 白色双向传输箭头（与 app.ico 同一设计）。"""
+    g = gp_open(hdc)
+    if not g:
+        return
+    gp_round_rect(g, x, y, size, size, size * 0.30, argb(COL_ACCENT))
+    pen = gp_pen(argb(COL_CARD), max(1.6, size * 0.075))
+    s = size / 30.0
+    gp_line(g, pen, x + 8.6 * s, y + 11.0 * s, x + 18.4 * s, y + 11.0 * s)
+    gp_poly(g, argb(COL_CARD), [(x + 17.2 * s, y + 6.0 * s), (x + 23.4 * s, y + 11.0 * s),
+                                (x + 17.2 * s, y + 16.0 * s)])
+    gp_line(g, pen, x + 11.6 * s, y + 19.0 * s, x + 21.4 * s, y + 19.0 * s)
+    gp_poly(g, argb(COL_CARD), [(x + 12.8 * s, y + 14.0 * s), (x + 6.6 * s, y + 19.0 * s),
+                                (x + 12.8 * s, y + 24.0 * s)])
+    gdiplus.GdipDeletePen(pen)
+    gdiplus.GdipDeleteGraphics(g)
+
+
+def app_icon_handle():
+    """优先取 exe 内嵌图标（资源号 1），取不到时回退系统默认图标。"""
+    try:
+        res = ctypes.cast(ctypes.c_void_p(1), wintypes.LPCWSTR)
+        h = user32.LoadIconW(kernel32.GetModuleHandleW(None), res)
+        if h:
+            return h
+    except Exception:
+        pass
+    return user32.LoadIconW(None, wintypes.LPCWSTR(IDI_APPLICATION))
+
 
 _GDIP = {'token': ctypes.c_size_t(0), 'ready': False}
 
@@ -521,7 +836,7 @@ OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.9')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/9.0')]
 
 
 def load_saved_cookie():
@@ -1188,17 +1503,16 @@ def grid_more_hit(hwnd, x, y):
 
 
 def draw_folder_icon(hdc, x, y):
-    br = gdi32.CreateSolidBrush(COL_ACCENT)
-    old = gdi32.SelectObject(hdc, br)
-    gdi32.RoundRect(hdc, x, y + 2, x + 30, y + 20, 8, 8)
-    gdi32.RoundRect(hdc, x, y + 10, x + 58, y + 46, 10, 10)
-    gdi32.SelectObject(hdc, old)
-    gdi32.DeleteObject(br)
-    br2 = gdi32.CreateSolidBrush(rgb(122, 162, 255))
-    old2 = gdi32.SelectObject(hdc, br2)
-    gdi32.RoundRect(hdc, x + 4, y + 17, x + 54, y + 42, 8, 8)
-    gdi32.SelectObject(hdc, old2)
-    gdi32.DeleteObject(br2)
+    """文件夹图标：GDI+ 抗锯齿双色（深色背片 + 主色前片 + 顶部高光）。"""
+    g = gp_open(hdc)
+    if not g:
+        return
+    gp_round_rect(g, x + 2, y + 3, 27, 20, 5.5, argb(COL_ACCENT_DK))
+    gp_round_rect(g, x + 2, y + 8, 54, 36, 7.5, argb(COL_ACCENT))
+    pen = gp_pen(argb(0xFFFFFF, 88), 1.6)
+    gp_line(g, pen, x + 8.5, y + 13.0, x + 49.5, y + 13.0)
+    gdiplus.GdipDeletePen(pen)
+    gdiplus.GdipDeleteGraphics(g)
 
 
 def draw_ext_badge(hdc, tx, ty, tw, th, name):
@@ -1206,11 +1520,12 @@ def draw_ext_badge(hdc, tx, ty, tw, th, name):
     bg, fg = BADGE_COLORS.get(k, BADGE_COLORS['other'])
     bx = tx + max(0, (tw - 66) // 2)
     by = ty + max(0, (th - 66) // 2)
-    br = gdi32.CreateSolidBrush(bg)
-    old = gdi32.SelectObject(hdc, br)
-    gdi32.RoundRect(hdc, bx, by, bx + 66, by + 66, 18, 18)
-    gdi32.SelectObject(hdc, old)
-    gdi32.DeleteObject(br)
+    g = gp_open(hdc)
+    if g:
+        gp_round_rect(g, bx, by, 66, 66, 18, argb(bg),
+                      argb(blend_col(fg, 0xFFFFFF, 0.76)), 1.3)
+        gdiplus.GdipDeleteGraphics(g)
+    gdi32.SetBkMode(hdc, TRANSPARENT)
     gdi32.SetTextColor(hdc, fg)
     of = gdi32.SelectObject(hdc, FONT_EXT)
     rc = RECT(bx, by, bx + 66, by + 66)
@@ -1251,21 +1566,16 @@ def grid_paint(hwnd):
             fill, border, bw = rgb(248, 251, 255), rgb(190, 205, 245), 1
         else:
             fill, border, bw = COL_CARD, COL_LINE, 1
-        br = gdi32.CreateSolidBrush(fill)
-        pen = gdi32.CreatePen(0, bw, border)
-        ob = gdi32.SelectObject(hdc, br)
-        op = gdi32.SelectObject(hdc, pen)
-        gdi32.RoundRect(hdc, l, t, r, b, 26, 26)
-        gdi32.SelectObject(hdc, ob)
-        gdi32.SelectObject(hdc, op)
-        gdi32.DeleteObject(br)
-        gdi32.DeleteObject(pen)
+        _g = gp_open(hdc)
+        if _g:
+            gp_round_rect(_g, l, t, r - l, b - t, 13, argb(fill), argb(border), float(bw))
+            gdiplus.GdipDeleteGraphics(_g)
         tx, ty, tw, th = l + 10, t + 10, (r - l) - 20, GRID_THUMB_H
-        br2 = gdi32.CreateSolidBrush(COL_CARD2)
-        ob2 = gdi32.SelectObject(hdc, br2)
-        gdi32.RoundRect(hdc, tx, ty, tx + tw, ty + th, 18, 18)
-        gdi32.SelectObject(hdc, ob2)
-        gdi32.DeleteObject(br2)
+        _g2 = gp_open(hdc)
+        if _g2:
+            gp_round_rect(_g2, tx, ty, tw, th, 13, argb(COL_CARD2),
+                          argb(blend_col(COL_LINE, 0xFFFFFF, 0.35)), 1.0)
+            gdiplus.GdipDeleteGraphics(_g2)
         name = e.get('name', '')
         if e.get('type') == 'dir':
             draw_folder_icon(hdc, tx + (tw - 58) // 2, ty + (th - 46) // 2)
@@ -2111,7 +2421,8 @@ def open_image_viewer(entry):
         wc.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
         wc.hbrBackground = BG_BRUSH
         wc.lpszClassName = 'PhoneShareImageView'
-        wc.hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_APPLICATION))
+        wc.hIcon = app_icon_handle()
+        wc.hIconSm = wc.hIcon
         user32.RegisterClassExW(ctypes.byref(wc))
         sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
         w, h = min(1100, max(560, sw - 240)), min(760, max(420, sh - 200))
@@ -2209,27 +2520,27 @@ def load_share():
     STATE['share_lan'] = lan
     target = share_qr_text()
     rows = [
-        {'key': 'public', 'avatar': ('公', chat_color('公网地址')), 'title': '公网地址',
+        {'key': 'public', 'avatar': icon_av('globe'), 'title': '公网地址',
          'body': public or '未开启（请运行桌面上的「启动公网访问」）',
          'desc': '发给家人朋友时使用；未开启时二维码改用本机地址',
          'actions': ([('复制', 'primary', 'copy_addr'), ('打开网页版', 'default', 'open_web')]
                      if public else [('复制本机地址', 'default', 'copy_lan')])},
-        {'key': 'lan', 'avatar': ('本', chat_color('本机地址')), 'title': '本机地址',
+        {'key': 'lan', 'avatar': icon_av('monitor'), 'title': '本机地址',
          'body': lan, 'desc': '仅本机浏览器可访问',
          'actions': [('复制', 'default', 'copy_lan')]},
-        {'key': 'guest', 'avatar': ('访', chat_color('访客口令')), 'title': '访客口令',
+        {'key': 'guest', 'avatar': icon_av('user'), 'title': '访客口令',
          'body': '已设置' if has_guest else '未开启（访客暂时无法登录）',
          'desc': '访客只能访问公开目录与访客上传，不能进入后台',
          'actions': [('设置新口令', 'primary', 'gen_pwd'), ('口令说明', 'default', 'pwd_help')]},
-        {'key': 'token', 'avatar': ('管', chat_color('管理员口令')), 'title': '管理员口令',
+        {'key': 'token', 'avatar': icon_av('key'), 'title': '管理员口令',
          'body': '已设置' if has_token else '未设置',
          'desc': '修改请使用左侧「后台设置」里的管理员口令一项', 'actions': []},
-        {'key': 'smb', 'avatar': ('S', chat_color('SMB 共享')), 'title': 'SMB 共享',
+        {'key': 'smb', 'avatar': icon_av('folder'), 'title': 'SMB 共享',
          'body': ('已开启' if smb_on else '未开启') + ('（账号 %s）' % acc if acc else ''),
          'desc': '在局域网里用资源管理器访问共享目录',
          'actions': [('关闭共享' if smb_on else '开启共享',
                       'danger' if smb_on else 'primary', 'smb_toggle')]},
-        {'key': 'qr', 'avatar': ('码', chat_color('二维码')), 'title': '二维码内容',
+        {'key': 'qr', 'avatar': icon_av('qr'), 'title': '二维码内容',
          'body': target, 'desc': '右侧二维码即此地址，可保存图片或点「刷新二维码」重建',
          'actions': []},
     ]
@@ -2481,7 +2792,7 @@ def load_notice():
         acts = [('允许删除', 'primary', 'approve'), ('拒绝删除', 'danger', 'reject')] if pending else []
         rows.append({
             'key': 'n%d' % i, 'title': r['type'], 'meta': r['time_s'], 'body': r['text'],
-            'avatar': ('申' if is_req else '通', COL_WARN if is_req else COL_ACCENT),
+            'avatar': icon_av('trash') if is_req else icon_av('bell'),
             'badge': None if pending else notice_badge(r),
             'actions': acts, 'selectable': True, '_row': r,
         })
@@ -2898,32 +3209,32 @@ def load_admin():
     rows = [
         {'key': 'pw', 'title': '管理员口令', 'body': '已设置' if has_token else '未设置',
          'desc': '进入桌面版与后台管理需要验证；修改前需输入当前口令',
-         'avatar': ('管', chat_color('管理员口令')), 'actions': [('修改口令', 'primary', 'pw')]},
+         'avatar': icon_av('key'), 'actions': [('修改口令', 'primary', 'pw')]},
         {'key': 'guest', 'title': '访客口令', 'body': '已设置' if has_guest else '未开启',
          'desc': '访客凭此口令访问公开目录与访客上传，不能进入后台',
-         'avatar': ('访', chat_color('访客口令')), 'actions': [('修改口令', 'default', 'guest')]},
+         'avatar': icon_av('user'), 'actions': [('修改口令', 'default', 'guest')]},
         {'key': 'bancfg', 'title': '安全策略',
          'body': '连续输错 %s 次后封禁 %s 秒' % (maxfails, locksec),
          'desc': '按 IP 限制口令的连续错误尝试',
-         'avatar': ('策', chat_color('安全策略')), 'actions': [('修改策略', 'default', 'bancfg')]},
+         'avatar': icon_av('shield'), 'actions': [('修改策略', 'default', 'bancfg')]},
         {'key': 'strict', 'title': '设备严格模式', 'body': '已开启' if strict else '已关闭',
          'desc': '开启后新设备需要管理员允许才能访问',
-         'avatar': ('设', chat_color('设备严格模式')), 'actions': [('查看状态', 'default', 'strict')]},
+         'avatar': icon_av('device'), 'actions': [('查看状态', 'default', 'strict')]},
         {'key': 'lock', 'title': '私人空间', 'body': '可立即上锁，或凭管理员口令解锁',
          'desc': '上锁后进入私人空间需要重新输入口令',
-         'avatar': ('私', chat_color('私人空间')),
+         'avatar': icon_av('lock'),
          'actions': [('锁定', 'default', 'lock'), ('解锁', 'primary', 'unlock')]},
         {'key': 'cache', 'title': '缩略图缓存', 'body': '清理本机缩略图缓存目录',
          'desc': '清理后图片首次显示会重新生成缩略图',
-         'avatar': ('缓', chat_color('缩略图缓存')), 'actions': [('清理缓存', 'default', 'cache')]},
+         'avatar': icon_av('image'), 'actions': [('清理缓存', 'default', 'cache')]},
         {'key': 'diag', 'title': '本机环境', 'body': '一键检测并修复运行环境',
          'desc': '调用本机的「一键检测修复」脚本',
-         'avatar': ('检', chat_color('本机环境')),
+         'avatar': icon_av('gear'),
          'actions': [('一键检测修复', 'primary', 'diag')]},
-        {'key': 'port', 'title': '本机端口', 'body': str(port), 'avatar': ('端', chat_color('本机端口')),
+        {'key': 'port', 'title': '本机端口', 'body': str(port), 'avatar': icon_av('chip'),
          'desc': '桌面端、网页端、手机端共用此端口', 'actions': []},
         {'key': 'public', 'title': '公网地址', 'body': public,
-         'desc': '由桌面上的「启动公网访问」提供', 'avatar': ('网', chat_color('公网地址')), 'actions': []},
+         'desc': '由桌面上的「启动公网访问」提供', 'avatar': icon_av('globe'), 'actions': []},
     ]
     cl_set(user32.GetDlgItem(STATE['hwnd'], CID_M_INFO), rows, on_action=admin_row_action)
     log_status('后台设置已刷新')
@@ -3065,14 +3376,15 @@ def paint_chrome(hdc, cw, ch):
     gdi32.LineTo(hdc, sb[2] - 1, ch)
     gdi32.SelectObject(hdc, old)
     gdi32.DeleteObject(pen)
+    draw_app_logo(hdc, 16, 15, 32)
     gdi32.SetBkMode(hdc, TRANSPARENT)
     gdi32.SetTextColor(hdc, COL_TXT)
     of = gdi32.SelectObject(hdc, FONT_BRAND)
-    user32.DrawTextW(hdc, '手机互传', -1, ctypes.byref(RECT(20, 16, sb[2] - 8, 44)),
+    user32.DrawTextW(hdc, '手机互传', -1, ctypes.byref(RECT(56, 14, sb[2] - 6, 42)),
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
     gdi32.SelectObject(hdc, FONT_SMALL)
     gdi32.SetTextColor(hdc, COL_SUB)
-    user32.DrawTextW(hdc, '桌面版 v' + VER, -1, ctypes.byref(RECT(21, 44, sb[2] - 8, 64)),
+    user32.DrawTextW(hdc, '桌面版 v' + VER, -1, ctypes.byref(RECT(57, 42, sb[2] - 6, 62)),
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
     gdi32.SelectObject(hdc, of)
     for key in ('toolbar', 'content'):
@@ -3523,20 +3835,7 @@ def cl_paint(hwnd):
             _fill_rect(hdc, l + 1, t + 10, l + 5, b - 10, br)
             gdi32.DeleteObject(br)
         if row.get('avatar'):
-            txt, col = row['avatar'][0], row['avatar'][1]
-            acx = CL_PAD + CL_AV // 2
-            acy = t + CL_PAD_Y + CL_AV // 2
-            br = gdi32.CreateSolidBrush(col)
-            ob = gdi32.SelectObject(hdc, br)
-            gdi32.Ellipse(hdc, acx - CL_AV // 2, acy - CL_AV // 2, acx + CL_AV // 2, acy + CL_AV // 2)
-            gdi32.SelectObject(hdc, ob)
-            gdi32.DeleteObject(br)
-            gdi32.SetTextColor(hdc, COL_CARD)
-            of = gdi32.SelectObject(hdc, FONT_BOLD)
-            ar = RECT(acx - CL_AV // 2, acy - CL_AV // 2, acx + CL_AV // 2, acy + CL_AV // 2)
-            user32.DrawTextW(hdc, str(txt)[:1], -1, ctypes.byref(ar),
-                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
-            gdi32.SelectObject(hdc, of)
+            draw_avatar(hdc, row['avatar'], CL_PAD, t + CL_PAD_Y)
         x = it['text_x']
         tw = it['text_w']
         ty = t + CL_PAD_Y
@@ -4315,7 +4614,8 @@ def main():
     wc.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
     wc.hbrBackground = BG_BRUSH
     wc.lpszClassName = 'PhoneShareNativeMain'
-    wc.hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_APPLICATION))
+    wc.hIcon = app_icon_handle()
+    wc.hIconSm = wc.hIcon
     user32.RegisterClassExW(ctypes.byref(wc))
 
     w, h = 1280, 800

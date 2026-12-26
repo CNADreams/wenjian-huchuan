@@ -18,7 +18,7 @@ import ctypes
 from ctypes import wintypes
 
 APP = '手机互传'
-VER = '8.9'
+VER = '9.0'
 CFG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 CFG_FILE = os.path.join(CFG_DIR, 'desktop.json')
 SERVICE_EXE = 'pstool-service.exe'
@@ -286,13 +286,27 @@ def watch_desktop_notify(icon, url, settings_file, stopping):
 def tray_icon(on_show, on_open_folder, on_quit):
     import pystray
     from PIL import Image, ImageDraw
-    img = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
+    # 与 app.ico 同一设计：蓝色渐变圆角方 + 白色双向传输箭头
+    s = 256
+    img = Image.new('RGBA', (s, s), (0, 0, 0, 0))
+    grad = Image.new('RGBA', (s, s))
+    gd = ImageDraw.Draw(grad)
+    top, bottom = (86, 131, 255), (38, 82, 214)
+    for y in range(s):
+        k = y / float(s - 1)
+        gd.line([(0, y), (s, y)], fill=(int(round(top[0] + (bottom[0] - top[0]) * k)),
+                                        int(round(top[1] + (bottom[1] - top[1]) * k)),
+                                        int(round(top[2] + (bottom[2] - top[2]) * k)), 255))
+    mask = Image.new('L', (s, s), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((6, 6, s - 6, s - 6), radius=59, fill=255)
+    img.paste(grad, (0, 0), mask)
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((10, 4, 54, 60), radius=9, fill=(42, 128, 185, 255))
-    d.rectangle((16, 12, 48, 50), fill=(255, 255, 255, 255))
-    d.line((22, 30, 42, 30), fill=(42, 128, 185, 255), width=3)
-    d.line((36, 24, 42, 30), fill=(42, 128, 185, 255), width=3)
-    d.line((36, 36, 42, 30), fill=(42, 128, 185, 255), width=3)
+    w = (255, 255, 255, 255)
+    d.rounded_rectangle((75, 93, 167, 115), radius=11, fill=w)
+    d.polygon([(159, 73), (203, 104), (159, 135)], fill=w)
+    d.rounded_rectangle((89, 141, 181, 163), radius=11, fill=w)
+    d.polygon([(97, 121), (53, 152), (97, 183)], fill=w)
+    img = img.resize((64, 64), Image.LANCZOS)
     menu = pystray.Menu(
         pystray.MenuItem('打开窗口', on_show, default=True),
         pystray.MenuItem('打开共享文件夹', on_open_folder),
