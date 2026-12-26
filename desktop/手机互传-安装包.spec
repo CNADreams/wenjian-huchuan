@@ -5,7 +5,7 @@ a = Analysis(
     ['installer.py'],
     pathex=[],
     binaries=[],
-    datas=[('手机互传.exe', '.'), ('pstool-service.exe', '.')],
+    datas=[('手机互传.exe', '.'), ('pstool-service.exe', '.'), ('desktop_app.exe', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

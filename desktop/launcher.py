@@ -18,11 +18,13 @@ import ctypes
 from ctypes import wintypes
 
 APP = '手机互传'
-VER = '8.2'
+VER = '8.3'
 CFG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 CFG_FILE = os.path.join(CFG_DIR, 'desktop.json')
 SERVICE_EXE = 'pstool-service.exe'
 SERVICE_SRC = os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__))), SERVICE_EXE)
+DESKTOP_APP_EXE = 'desktop_app.exe'
+DESKTOP_APP_SRC = os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__))), DESKTOP_APP_EXE)
 NOTIFY_STATE_FILE = os.path.join(CFG_DIR, '.notify_seq')
 
 
@@ -354,6 +356,8 @@ def focus_existing_window():
         u.GetWindowTextLengthW.restype = ctypes.c_int
         u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         u.GetWindowTextW.restype = ctypes.c_int
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetClassNameW.restype = ctypes.c_int
         u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
         u.SetForegroundWindow.argtypes = [wintypes.HWND]
         try:
@@ -365,22 +369,30 @@ def focus_existing_window():
         def cb(h, _):
             if not u.IsWindowVisible(h):
                 return True
+            cls = ctypes.create_unicode_buffer(128)
+            u.GetClassNameW(h, cls, 128)
             n = u.GetWindowTextLengthW(h)
             if n <= 0:
                 return True
             buf = ctypes.create_unicode_buffer(n + 1)
             u.GetWindowTextW(h, buf, n + 1)
             t = buf.value
-            # 页面标题：登录后是「手机 <-> 电脑 文件」，未登录是「需要口令」。
-            # 两个都要认，否则登录阶段的窗口会被当成不存在，导致重复开新窗口。
-            if (APP in t) or ('手机' in t and '电脑' in t) or t == '需要口令':
-                # 跳过卡死（未响应）的窗口，否则“点了没反应”
+            cn = cls.value
+            # 原生窗口与其口令框优先；浏览器窗口只认本应用的独立应用窗口，
+            # 避免把标题里同时含“手机”“电脑”的普通网页（例如 GitHub 仓库页）误判成应用窗口。
+            is_native = (cn == 'PhoneShareNativeMain' or cn.startswith('PhoneShareInputDlg_'))
+            is_app_browser = (cn == 'Chrome_WidgetWin_1' and
+                              (t == '需要口令' or '手机 <-> 电脑' in t or t.startswith(APP)))
+            if is_native or is_app_browser:
                 try:
                     if u.IsHungAppWindow(h):
                         return True
                 except Exception:
                     pass
-                found.append(h)
+                if is_native:
+                    found.insert(0, h)
+                else:
+                    found.append(h)
             return True
         u.EnumWindows(EnumProc(cb), 0)
         if not found:
@@ -523,7 +535,7 @@ def watch_open_request(url):
                 # 已有窗口时只切到前面，不再新开窗口。
                 if focus_existing_window():
                     continue
-                open_browser(url)
+                open_native_app(url)
         except Exception:
             pass
 
@@ -532,6 +544,38 @@ def open_browser(url):
     """进程内串行化：主流程与 .open_request 监听线程可能同时请求开窗，
        必须加锁，否则窗口尚未建成时两处都检测不到，会各开一个窗口。"""
     with _BROWSER_LOCK:
+        _open_browser_unlocked(url)
+
+
+def _native_app_cmd(url):
+    """定位原生窗口程序：优先同目录 exe，再取打包内嵌 exe，最后回退源码。"""
+    base = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+    exe = os.path.join(base, DESKTOP_APP_EXE)
+    if os.path.isfile(exe):
+        return [exe, '--url=' + url]
+    if os.path.isfile(DESKTOP_APP_SRC):
+        return [DESKTOP_APP_SRC, '--url=' + url]
+    py = os.path.join(base, 'desktop_app.py')
+    if os.path.isfile(py):
+        return [sys.executable, py, '--url=' + url]
+    return None
+
+
+def open_native_app(url):
+    """优先打开纯 Win32 原生窗口；原生程序缺失时回退到浏览器独立窗口。"""
+    with _BROWSER_LOCK:
+        if focus_existing_window():
+            return
+        cmd = _native_app_cmd(url)
+        if cmd:
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(30):
+                    time.sleep(0.1)
+                    if focus_existing_window():
+                        return
+            except OSError:
+                pass
         _open_browser_unlocked(url)
 
 
@@ -672,7 +716,7 @@ def main():
                 cfg['port'] = p
                 save_cfg(cfg)
             if not background:
-                open_browser(url)
+                open_native_app(url)
             def open_shared_folder():
                 try:
                     os.startfile(share)
@@ -686,7 +730,7 @@ def main():
                 except Exception:
                     pass
                 os._exit(0)
-            icon = tray_icon(lambda: open_browser(url), open_shared_folder, quit_shared)
+            icon = tray_icon(lambda: open_native_app(url), open_shared_folder, quit_shared)
             notify_stop = threading.Event()
             _notify_cfg = shared or os.path.join(CFG_DIR, '后台设置.txt')
             icon.run(setup=lambda _icon=None: start_notify_watcher(icon, url, _notify_cfg, notify_stop))
@@ -733,7 +777,7 @@ def main():
             time.sleep(0.15)
 
     def show():
-        open_browser(url)
+        open_native_app(url)
 
     def open_folder():
         try:
@@ -763,7 +807,7 @@ def main():
         os._exit(0)
 
     if not background:
-        open_browser(url)
+        open_native_app(url)
     icon = tray_icon(show, open_folder, quit_app)
     notify_stop = threading.Event()
     _notify_cfg = shared or os.path.join(CFG_DIR, '后台设置.txt')

@@ -1,6 +1,6 @@
 # 手机互传（PhoneShare）
 
-手机与电脑互传文件的 Windows 小工具：电脑运行一个本地 HTTP 服务，手机通过浏览器访问，即可浏览、上传、下载文件。可选通过 Cloudflare 临时隧道把本机服务映射为公网 HTTPS 地址。
+手机与电脑互传文件的 Windows 小工具：电脑运行一个本地 HTTP 服务，桌面端以纯 Win32 原生窗口操作文件，手机通过浏览器访问，即可浏览、上传、下载文件。可选通过 Cloudflare 临时隧道把本机服务映射为公网 HTTPS 地址。
 
 本仓库只包含源代码，不包含任何真实口令、公网地址、设备记录、消息记录、日志或用户文件。
 
@@ -18,6 +18,7 @@ server/
   清理缓存.py               可再生缓存清理脚本
 desktop/
   launcher.py               Windows 桌面启动器（托盘、通知、复用/拉起服务）
+  desktop_app.py            纯 Win32 原生桌面窗口（调用本地服务接口，不依赖浏览器）
   installer.py              安装器
   native_ui.py              安装器使用的原生界面
   pstool-service.spec       服务端 PyInstaller 配置

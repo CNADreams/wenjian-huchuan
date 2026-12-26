@@ -5,7 +5,7 @@ a = Analysis(
     ['launcher.py'],
     pathex=[],
     binaries=[],
-    datas=[('pstool-service.exe', '.')],
+    datas=[('pstool-service.exe', '.'), ('desktop_app.exe', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
