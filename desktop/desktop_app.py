@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v10.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v11.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -26,7 +26,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '10.0'
+VER = '11.0'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -821,6 +821,7 @@ CID_C_TITLE = 2315
 CID_D_APPROVE, CID_D_DENY, CID_D_NOTE, CID_D_PIN, CID_D_STRICT = 2401, 2402, 2403, 2404, 2405
 CID_D_UNBAN, CID_D_BAN, CID_D_REFRESH = 2406, 2407, 2408
 CID_D_LIST, CID_D_BANS = 2410, 2411
+CID_D_NEW, CID_D_ACC, CID_D_LOGIN, CID_D_AUDIT = 2409, 2420, 2421, 2422
 CID_A_CHECK, CID_A_HOME, CID_A_USAGE = 2501, 2502, 2503
 CID_A_INFO = 2510
 CID_M_PW, CID_M_GUEST, CID_M_BANCFG, CID_M_LOCK, CID_M_UNLOCK = 2601, 2602, 2603, 2604, 2605
@@ -831,7 +832,7 @@ CID_USER_BTN, CID_SYS_GEAR = 2641, 2642
 
 NAV = [
     ('文件', CID_NAV_FILES), ('分享', CID_NAV_SHARE), ('通知', CID_NAV_NOTICE),
-    ('群聊', CID_NAV_CHAT), ('设备', CID_NAV_DEV), ('版本更新', CID_NAV_ABOUT),
+    ('群聊', CID_NAV_CHAT), ('账号', CID_NAV_DEV), ('版本更新', CID_NAV_ABOUT),
     ('后台设置', CID_NAV_ADMIN),
 ]
 VIEW_OF_NAV = {cid: name for name, cid in
@@ -851,6 +852,7 @@ STATE = {
     'devid': '', 'chats': [], 'groups': [], 'devs': [], 'delreq': [], 'notes': [],
     'scope': '', 'scope_names': [], 'notice_rows': [], 'qr_png': b'', 'qr_tmp': '', 'qr_for': '', 'grid': None,
     'who': '管理员', 'who_role': 'owner', 'who_acc': False, 'share_root': '',
+    'accounts': [], 'account_logins': [], 'audit_rows': [], 'account_filter': '',
 }
 JAR = http.cookiejar.CookieJar()
 OPENER = urllib.request.build_opener(
@@ -1190,7 +1192,9 @@ def refresh_who():
         STATE['who'] = obj.get('name') or '管理员'
         STATE['who_role'] = obj.get('role') or 'owner'
         STATE['who_acc'] = bool(obj.get('is_account'))
+        STATE['who_perms'] = list(obj.get('perms') or [])
     update_who_button()
+    apply_permissions()
     return STATE.get('who', '管理员')
 
 
@@ -1199,6 +1203,20 @@ def update_who_button():
     if not h:
         return
     user32.InvalidateRect(h, None, True)
+
+
+def apply_permissions():
+    owner = STATE.get('who_role', 'owner') == 'owner'
+    perms = set(STATE.get('who_perms') or [])
+    for cid, _h, _text in STATE.get('nav', []):
+        if cid == CID_NAV_CHAT:
+            user32.ShowWindow(_h, SW_SHOW if owner or 'message' in perms else SW_HIDE)
+    for cid, allowed in ((CID_UPLOAD, owner or 'upload' in perms),
+                         (CID_DOWNLOAD, owner or 'download' in perms),
+                         (CID_ZIP, owner or 'download' in perms)):
+        h = user32.GetDlgItem(STATE['hwnd'], cid) if STATE.get('hwnd') else None
+        if h:
+            user32.ShowWindow(h, SW_SHOW if allowed else SW_HIDE)
 
 
 def login_dialog(owner, preset=None):
@@ -1331,7 +1349,42 @@ def login_flow(owner):
             return False
 
 
+def do_setup(pw):
+    ok, obj, _ = post('/api/setup', **{'pass': pw})
+    if not ok or not obj.get('ok'):
+        show_error('首次设置失败', obj)
+        return False
+    for c in JAR:
+        if c.name == 'psauth':
+            save_cookie_value(c.value)
+    return True
+
+
+def setup_flow(owner):
+    msgbox('首次使用：请先设置管理员密码。之后可用它进入后台、创建账号并分配权限。',
+           TITLE, MB_OK | MB_ICONINFORMATION, owner)
+    while True:
+        pw = input_box(owner, '首次设置', '请输入管理员密码（至少 8 位）：', '', password=True)
+        if pw is None:
+            return False
+        if len(pw.strip()) < 8:
+            msgbox('管理员密码至少 8 位', TITLE, MB_OK | MB_ICONWARNING, owner)
+            continue
+        pw2 = input_box(owner, '首次设置', '请再输入一次管理员密码：', '', password=True)
+        if pw2 is None:
+            return False
+        if pw2 != pw:
+            msgbox('两次输入的密码不一致', TITLE, MB_OK | MB_ICONWARNING, owner)
+            continue
+        if do_setup(pw.strip()):
+            refresh_who()
+            return True
+
+
 def check_auth(owner):
+    ok_setup, setup, _ = api('GET', '/api/setup_status')
+    if ok_setup and setup.get('needs_setup'):
+        return setup_flow(owner)
     token = load_saved_cookie()
     if token and not any(c.name == 'psauth' for c in JAR):
         JAR.set_cookie(http.cookiejar.Cookie(
@@ -1362,13 +1415,13 @@ def user_menu():
         items.append((tick + label, lambda n=key: switch_login(n), 'normal'))
     items.append(('sep', None, 'sep'))
     items.append(('新建访问账号…', lambda: open_account_create(), 'normal'))
-    items.append(('管理访问账号…', lambda: switch_view('admin'), 'normal'))
+    items.append(('管理访问账号…', lambda: switch_view('devices'), 'normal'))
     open_popup_menu(STATE['hwnd'], items)
 
 
 def open_account_create():
     """从登录人菜单直接新建访问账号：先切到后台设置再弹出新建框。"""
-    switch_view('admin')
+    switch_view('devices')
     admin_account_add()
 
 
@@ -2945,7 +2998,6 @@ def load_share():
     port = sh.get('port', '') if ok and sh.get('ok') else ''
     lan = 'http://127.0.0.1:%s' % port if port else STATE['base']
     has_token = bool(ok2 and st.get('ok') and st.get('has_token'))
-    has_guest = bool(ok2 and st.get('ok') and st.get('has_guest'))
     smb_on = bool(ok3 and smb.get('ok') and smb.get('share'))
     acc = smb.get('account_name', '') if ok3 and smb.get('ok') else ''
     STATE['share_public'] = public
@@ -2960,10 +3012,6 @@ def load_share():
         {'key': 'lan', 'avatar': icon_av('monitor'), 'title': '本机地址',
          'body': lan, 'desc': '仅本机浏览器可访问',
          'actions': [('复制', 'default', 'copy_lan')]},
-        {'key': 'guest', 'avatar': icon_av('user'), 'title': '访客口令',
-         'body': '已设置' if has_guest else '未开启（访客暂时无法登录）',
-         'desc': '访客只能访问公开目录与访客上传，不能进入后台',
-         'actions': [('设置新口令', 'primary', 'gen_pwd'), ('口令说明', 'default', 'pwd_help')]},
         {'key': 'token', 'avatar': icon_av('key'), 'title': '管理员口令',
          'body': '已设置' if has_token else '未设置',
          'desc': '修改请使用左侧「后台设置」里的管理员口令一项', 'actions': []},
@@ -3523,26 +3571,206 @@ def chat_clear():
     load_chat()
 
 
-# ---------- 设备视图 ----------
+# ---------- 账号视图 ----------
+PERM_TEXT = {'view': '浏览', 'download': '下载', 'upload': '上传', 'message': '群聊'}
+
+
+def perms_text(perms):
+    return '、'.join(PERM_TEXT.get(x, x) for x in (perms or [])) or '无权限'
+
+
+def choose_perms_dialog(owner, current=None):
+    """账号权限复选框；返回权限列表，取消返回 None。"""
+    current = set(current or [])
+    result = {'val': None}
+    W, CW = 430, 414
+    WC = WNDCLASSEXW()
+    WC.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    WC.hInstance = kernel32.GetModuleHandleW(None)
+    WC.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+    WC.hbrBackground = CARD_BRUSH
+    WC.lpszClassName = 'PhoneSharePermDlg_' + uuid.uuid4().hex[:8]
+
+    @WNDPROC
+    def proc(hwnd, message, wparam, lparam):
+        if message == WM_CREATE:
+            pr = make_ctrl('Static', '选择这个账号可以使用的功能：', SS_LEFT, 18, 16, CW - 36, 24, hwnd, 0)
+            if FONT:
+                user32.SendMessageW(pr, WM_SETFONT, FONT, 1)
+            labels = [('view', '浏览文件与文件夹'), ('download', '下载文件'),
+                      ('upload', '上传文件'), ('message', '发送群聊消息')]
+            for i, (key, text) in enumerate(labels):
+                cid = 2701 + i
+                h = make_ctrl('Button', text, 0x0003 | WS_TABSTOP, 18, 52 + i * 38, CW - 36, 30, hwnd, cid)
+                if FONT:
+                    user32.SendMessageW(h, WM_SETFONT, FONT, 1)
+                user32.SendMessageW(h, 0x00F1, 1 if key in current else 0, 0)
+            make_ctrl('Button', '确定', BS_OWNERDRAW | WS_TABSTOP, CW - 210, 220, 90, 36, hwnd, 2710)
+            make_ctrl('Button', '取消', BS_OWNERDRAW | WS_TABSTOP, CW - 110, 220, 90, 36, hwnd, 2711)
+            return 0
+        if message == SP_DRAWITEM:
+            try:
+                dis = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
+                if dis.CtlType == ODT_BUTTON:
+                    draw_button(dis)
+            except Exception:
+                pass
+            return 1
+        if message == SP_CTLCOLORSTATIC:
+            gdi32.SetTextColor(wparam, COL_TXT)
+            gdi32.SetBkColor(wparam, COL_CARD)
+            return CARD_BRUSH
+        if message == WM_ERASEBKGND:
+            rc = RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
+            return 1
+        if message == WM_COMMAND:
+            cid = wparam & 0xFFFF
+            if cid == 2710:
+                result['val'] = [key for i, key in enumerate(('view', 'download', 'upload', 'message'))
+                                 if user32.SendMessageW(user32.GetDlgItem(hwnd, 2701 + i), 0x00F0, 0, 0) == 1]
+                user32.DestroyWindow(hwnd)
+                return 0
+            if cid in (2711, 2):
+                user32.DestroyWindow(hwnd)
+                return 0
+        if message == WM_KEYDOWN and wparam == VK_ESCAPE:
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_CLOSE:
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_DESTROY and STATE.get('hwnd'):
+            user32.PostMessageW(STATE['hwnd'], WM_INPUT_DONE, 0, 0)
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    WC.lpfnWndProc = proc
+    B_STYLE[2710] = 'primary'
+    B_STYLE[2711] = 'default'
+    user32.RegisterClassExW(ctypes.byref(WC))
+    x = (user32.GetSystemMetrics(0) - W) // 2
+    y = (user32.GetSystemMetrics(1) - 280) // 2
+    hwnd = user32.CreateWindowExW(0, WC.lpszClassName, '账号权限', WS_OVERLAPPEDWINDOW,
+                                  x, y, W, 280, owner, None, WC.hInstance, None)
+    if owner:
+        user32.EnableWindow(owner, False)
+    user32.ShowWindow(hwnd, SW_SHOW)
+    m = MSG()
+    while True:
+        r = user32.GetMessageW(ctypes.byref(m), None, 0, 0)
+        if r <= 0 or m.message == WM_INPUT_DONE:
+            break
+        user32.TranslateMessage(ctypes.byref(m))
+        user32.DispatchMessageW(ctypes.byref(m))
+    if owner:
+        user32.EnableWindow(owner, True)
+        user32.SetForegroundWindow(owner)
+    return result['val']
+
+
+def load_accounts():
+    owner = STATE.get('who_role', 'owner') == 'owner'
+    if not owner:
+        rows = [{'key': 'deny', 'title': '需要管理员身份', 'body': '当前登录身份：%s' % STATE.get('who', ''),
+                 'desc': '只有管理员可以创建账号、分配权限和查看登录设备与操作记录',
+                 'avatar': icon_av('lock'), 'actions': []}]
+        for cid in (CID_D_ACC, CID_D_LOGIN, CID_D_AUDIT):
+            cl_set(user32.GetDlgItem(STATE['hwnd'], cid), rows)
+        log_status('账号管理需要管理员身份')
+        return
+    ok, acc, _ = api('GET', '/api/accounts')
+    accounts = list(acc.get('items', [])) if ok and acc.get('ok') else []
+    STATE['accounts'] = accounts
+    rows = []
+    for a in accounts:
+        aid = a.get('id', '')
+        rows.append({
+            'key': 'acc:' + aid, 'title': a.get('name', ''),
+            'body': ('备注：' + a.get('note', '')) if a.get('note') else '未填备注',
+            'desc': '权限：%s · 创建 %s · 最近登录 %s' % (
+                perms_text(a.get('perms')), date_short(a.get('created')) or '-',
+                fmt_time(a.get('last')) if a.get('last') else '从未登录'),
+            'meta': '已启用' if a.get('enabled', True) else '已停用',
+            'badge': ('启用', COL_OK, COL_OK2) if a.get('enabled', True) else ('停用', COL_DANGER, COL_DANGER2),
+            'avatar': {'text': (a.get('name', '') or '?')[:1], 'color': chat_color(a.get('name', ''))},
+            'actions': [('改密码', 'default', 'pw:' + aid), ('权限', 'primary', 'perms:' + aid),
+                        ('备注', 'default', 'note:' + aid), ('登录设备', 'default', 'logins:' + aid),
+                        ('停用' if a.get('enabled', True) else '启用', 'default', 'toggle:' + aid),
+                        ('删除', 'danger', 'del:' + aid)],
+        })
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_D_ACC), rows,
+           on_action=account_row_action, empty='还没有访问账号，点上方「新建账号」创建')
+    aid = STATE.get('account_filter', '')
+    query = ('?account_id=' + q(aid)) if aid else ''
+    ok_l, lg, _ = api('GET', '/api/account_logins' + query)
+    logins = list(lg.get('items', [])) if ok_l and lg.get('ok') else []
+    STATE['account_logins'] = logins
+    lrows = []
+    for x in logins:
+        device = ' '.join(v for v in (x.get('os'), x.get('model'), x.get('browser')) if v) or '未知设备'
+        lrows.append({'key': 'l%s%s' % (x.get('t'), x.get('devid', '')), 'title': device,
+                      'body': '%s · IP %s%s' % (x.get('name', ''), x.get('ip', ''),
+                                               (' · ' + x.get('detail')) if x.get('detail') else ''),
+                      'meta': fmt_time(x.get('t')), 'avatar': icon_av('monitor'),
+                      'badge': ('成功', COL_OK, COL_OK2) if x.get('ok') else ('失败', COL_DANGER, COL_DANGER2),
+                      'actions': []})
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_D_LOGIN), lrows,
+           empty='还没有登录记录' if not aid else '这个账号还没有登录记录')
+    ok_a, au, _ = api('GET', '/api/audit')
+    audits = list(au.get('items', [])) if ok_a and au.get('ok') else []
+    STATE['audit_rows'] = audits
+    arows = [{'key': 'a%s%s' % (x.get('t'), i), 'title': x.get('action', ''),
+              'body': '%s · %s' % (x.get('actor', ''), x.get('detail', '')),
+              'meta': fmt_time(x.get('t')), 'avatar': icon_av('shield'), 'actions': []}
+             for i, x in enumerate(audits)]
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_D_AUDIT), arows, empty='还没有后台操作记录')
+    who = next((a.get('name', '') for a in accounts if a.get('id') == aid), '')
+    log_status('账号 %d 个 · 登录记录 %d 条 · 操作记录 %d 条%s'
+               % (len(accounts), len(logins), len(audits), (' · 当前筛选：' + who) if who else ''))
+
+
+def account_row_action(row, key):
+    action, aid = key.split(':', 1)
+    if action == 'logins':
+        STATE['account_filter'] = aid
+        load_accounts()
+        return
+    if action == 'pw':
+        admin_account_set_pw(aid)
+    elif action == 'perms':
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+        if not acc:
+            return
+        perms = choose_perms_dialog(STATE['hwnd'], acc.get('perms'))
+        if perms is None:
+            return
+        ok, obj, _ = post('/api/account_set', id=aid, perms=perms)
+        if not ok or not obj.get('ok'):
+            show_error('修改权限失败', obj)
+            return
+        log_status('账号「%s」权限已更新：%s' % (acc.get('name', ''), perms_text(perms)))
+        load_accounts()
+    elif action == 'note':
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+        if not acc:
+            return
+        note = input_box(STATE['hwnd'], '账号备注', '输入备注（给谁用、什么用途，最多 60 字）：', acc.get('note', ''))
+        if note is None:
+            return
+        ok, obj, _ = post('/api/account_set', id=aid, note=note.strip())
+        if not ok or not obj.get('ok'):
+            show_error('修改备注失败', obj)
+            return
+        load_accounts()
+    elif action == 'toggle':
+        admin_account_toggle(aid)
+    elif action == 'del':
+        admin_account_del(aid)
+
+
 def load_devices():
-    ok, dl, _ = api('GET', '/api/dev_list')
-    ok2, bl, _ = api('GET', '/api/ban_list')
-    STATE['devs'] = list(dl.get('devs', [])) if ok and dl.get('ok') else []
-    bans = list(bl.get('bans', [])) if ok2 and bl.get('ok') else []
-    rows = [(x.get('note') or x.get('name', ''), x.get('name', ''),
-             x.get('ip', ''), x.get('state', ''),
-             '固定' if x.get('pinned') else '', fmt_time(x.get('last')), x.get('id', ''))
-            for x in STATE['devs']]
-    fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_D_LIST), rows)
-    brows = []
-    if isinstance(bans, dict):
-        brows = [(ip, str(v)) for ip, v in bans.items()]
-    elif isinstance(bans, list):
-        brows = [(str(x.get('ip', '')), str(x.get('until', x.get('remain', '')))) for x in bans]
-    STATE['bans'] = brows
-    fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_D_BANS), brows)
-    log_status('设备 %d 台 · 封禁 %d 条 · 严格模式%s'
-               % (len(STATE['devs']), len(brows), '开' if dl.get('strict') else '关'))
+    load_accounts()
 
 
 def device_action(action):
@@ -3764,13 +3992,12 @@ def load_admin():
     if not ok and isinstance(st, dict) and '只有管理员' in str(st.get('error', '')):
         rows = [{'key': 'deny', 'title': '需要管理员身份',
                  'body': '当前登录身份为「%s」' % (STATE.get('who') or '访客'),
-                 'desc': '访问账号与访客只能浏览公开文件与上传，不能管理后台；可在左下角「登录人」切换回管理员',
+                 'desc': '访问账号只能使用管理员分配的功能，不能管理后台；可在左下角「登录人」切换回管理员',
                  'avatar': icon_av('lock'), 'actions': []}]
         cl_set(user32.GetDlgItem(STATE['hwnd'], CID_M_INFO), rows)
         log_status('后台设置需要管理员身份')
         return
     has_token = bool(ok and st.get('ok') and st.get('has_token'))
-    has_guest = bool(ok and st.get('ok') and st.get('has_guest'))
     maxfails = st.get('maxfails', '?') if ok and st.get('ok') else '?'
     locksec = st.get('locksec', '?') if ok and st.get('ok') else '?'
     strict = bool(ok3 and dl.get('ok') and dl.get('strict'))
@@ -3781,9 +4008,6 @@ def load_admin():
         {'key': 'pw', 'title': '管理员口令', 'body': '已设置' if has_token else '未设置',
          'desc': '进入桌面版与后台管理需要验证；修改前需输入当前口令',
          'avatar': icon_av('key'), 'actions': [('修改口令', 'primary', 'pw')]},
-        {'key': 'guest', 'title': '访客口令', 'body': '已设置' if has_guest else '未开启',
-         'desc': '访客凭此口令访问公开目录与访客上传，不能进入后台',
-         'avatar': icon_av('user'), 'actions': [('修改口令', 'default', 'guest')]},
         {'key': 'bancfg', 'title': '安全策略',
          'body': '连续输错 %s 次后封禁 %s 秒' % (maxfails, locksec),
          'desc': '按 IP 限制口令与账号密码的连续错误尝试',
@@ -3795,26 +4019,11 @@ def load_admin():
          'desc': '上锁后进入私人空间需要重新输入管理员口令',
          'avatar': icon_av('lock'),
          'actions': [('锁定', 'default', 'lock'), ('解锁', 'primary', 'unlock')]},
-        {'key': 'acc_new', 'title': '访问账号（给指定的人）',
-         'body': ('已创建 %d 个账号' % len(accounts)) if accounts else '还没有创建访问账号',
-         'desc': '为指定的人创建专属账号密码；对方打开分享网址后选择账号并输入密码即可访问（访客权限：浏览公开文件与访客上传，不能进后台）',
-         'avatar': icon_av('user'), 'actions': [('新建账号', 'primary', 'acc_add')]},
+        {'key': 'acc_new', 'title': '账号管理',
+         'body': ('已创建 %d 个访问账号' % len(accounts)) if accounts else '还没有创建访问账号',
+         'desc': '在左侧「账号」页创建账号、设置独立密码与备注、分配权限，并查看登录设备和操作记录',
+         'avatar': icon_av('user'), 'actions': [('打开账号页', 'primary', 'acc_open')]},
     ]
-    for a in accounts:
-        aid = a.get('id', '')
-        last = a.get('last') or 0
-        created = a.get('created') or 0
-        rows.append({
-            'key': 'acc:' + aid, 'title': a.get('name', ''),
-            'body': ('备注：' + a.get('note', '')) if a.get('note') else '未填备注',
-            'desc': '创建 %s · 最近登录 %s · %s' % (
-                date_short(created) or '-', fmt_time(last) if last else '从未登录',
-                '已启用' if a.get('enabled', True) else '已停用'),
-            'avatar': {'text': (a.get('name', '') or '?')[:1], 'color': chat_color(a.get('name', ''))},
-            'actions': [('改密码', 'default', 'acc_pw:' + aid),
-                        ('停用' if a.get('enabled', True) else '启用', 'default', 'acc_toggle:' + aid),
-                        ('删除', 'danger', 'acc_del:' + aid)],
-        })
     cl_set(user32.GetDlgItem(STATE['hwnd'], CID_M_INFO), rows, on_action=admin_row_action)
     log_status('后台设置已刷新')
 
@@ -3822,8 +4031,6 @@ def load_admin():
 def admin_row_action(row, key):
     if key == 'pw':
         admin_change_pw('口令码')
-    elif key == 'guest':
-        admin_change_pw('访客口令')
     elif key == 'bancfg':
         admin_bancfg()
     elif key == 'strict':
@@ -3834,6 +4041,8 @@ def admin_row_action(row, key):
         admin_unlock()
     elif key == 'acc_add':
         admin_account_add()
+    elif key == 'acc_open':
+        switch_view('devices')
     elif key.startswith('acc_pw:'):
         admin_account_set_pw(key.split(':', 1)[1])
     elif key.startswith('acc_toggle:'):
@@ -3850,16 +4059,22 @@ def admin_account_add():
     if not pw:
         return
     note = input_box(STATE['hwnd'], '新建访问账号', '备注（给谁用，可留空）：')
-    ok, obj, _ = post('/api/account_add', **{'name': name.strip(), 'pass': pw.strip(), 'note': (note or '').strip()})
+    if note is None:
+        return
+    perms = choose_perms_dialog(STATE['hwnd'])
+    if perms is None:
+        return
+    ok, obj, _ = post('/api/account_add', **{'name': name.strip(), 'pass': pw.strip(),
+                                            'note': note.strip(), 'perms': perms})
     if not ok or not obj.get('ok'):
         show_error('新建访问账号失败', obj)
         return
     url = STATE.get('share_public') or STATE.get('share_lan') or STATE['base']
-    msgbox('访问账号已创建：%s\r\n\r\n把网址 %s 和账号密码一起发给对方；'
-           '对方打开后在登录页选择该账号并输入密码即可进入（访客权限）。\r\n\r\n'
-           '账号或密码忘记时，可随时在这里改密码或删除账号。' % (name.strip(), url),
-           TITLE, MB_OK | MB_ICONINFORMATION)
-    load_admin()
+    msgbox('访问账号已创建：%s\r\n\r\n把网址 %s、账号名和账号密码一起发给对方；'
+           '对方打开后填写账号名和密码即可进入。\r\n\r\n'
+           '当前权限：%s。可随时在「账号」页修改密码、备注、权限或停用账号。'
+           % (name.strip(), url, perms_text(perms)), TITLE, MB_OK | MB_ICONINFORMATION)
+    switch_view('devices')
 
 
 def admin_account_set_pw(aid):
@@ -3877,7 +4092,7 @@ def admin_account_set_pw(aid):
         show_error('修改密码失败', obj)
         return
     log_status('账号「%s」密码已更新' % acc.get('name', ''))
-    load_admin()
+    load_accounts()
 
 
 def admin_account_toggle(aid):
@@ -3891,7 +4106,7 @@ def admin_account_toggle(aid):
         show_error('操作失败', obj)
         return
     log_status('账号「%s」已%s' % (acc.get('name', ''), '启用' if new_val else '停用'))
-    load_admin()
+    load_accounts()
 
 
 def admin_account_del(aid):
@@ -3908,7 +4123,9 @@ def admin_account_del(aid):
         show_error('删除账号失败', obj)
         return
     log_status('账号「%s」已删除' % acc.get('name', ''))
-    load_admin()
+    if STATE.get('account_filter') == aid:
+        STATE['account_filter'] = ''
+    load_accounts()
 
 
 def admin_change_pw(field):
@@ -4891,22 +5108,21 @@ def create_views(hwnd):
     btn(hwnd, '发送', CID_C_SEND, 'chat', 'primary')
     btn(hwnd, '发图片/视频', CID_C_IMG, 'chat')
 
-    # 设备视图
-    for text, cid, style in [('允许设备', CID_D_APPROVE, 'primary'),
-                             ('拒绝设备', CID_D_DENY, 'danger'),
-                             ('设备备注', CID_D_NOTE, 'default'),
-                             ('固定/取消固定', CID_D_PIN, 'default'),
-                             ('严格模式', CID_D_STRICT, 'default'),
-                             ('解封 IP', CID_D_UNBAN, 'default'),
-                             ('封禁 IP', CID_D_BAN, 'danger'),
-                             ('刷新', CID_D_REFRESH, 'default')]:
-        btn(hwnd, text, cid, 'devices', style)
-    label(hwnd, '已连接设备', 'devices')
-    STATE['dev_lv'] = reg('devices', make_lv(hwnd, CID_D_LIST, [
-        ('备注', 160), ('设备', 200), ('IP', 180), ('状态', 100),
-        ('固定', 70), ('最近在线', 150), ('设备编号', 320)]))
-    label(hwnd, '封禁名单', 'devices')
-    STATE['ban_lv'] = reg('devices', make_lv(hwnd, CID_D_BANS, [('IP', 300), ('到期/剩余', 200)]))
+    # 账号视图：账号与权限 / 登录设备 / 后台操作记录
+    btn(hwnd, '新建账号', CID_D_NEW, 'devices', 'primary')
+    btn(hwnd, '刷新', CID_D_REFRESH, 'devices', 'default')
+    h = label(hwnd, '账号与权限', 'devices', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    cl_make(hwnd, CID_D_ACC, 'devices')
+    h = label(hwnd, '登录设备记录', 'devices', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    cl_make(hwnd, CID_D_LOGIN, 'devices')
+    h = label(hwnd, '后台操作记录', 'devices', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    cl_make(hwnd, CID_D_AUDIT, 'devices')
 
     # 版本更新视图
     for text, cid, style in [('刷新', CID_A_USAGE, 'default'),
@@ -5104,17 +5320,24 @@ def relayout(hwnd):
             elif cid == CID_C_IMG:
                 user32.MoveWindow(h, x2 + w2 - send_w, msg_bottom + 56, send_w, 40, True)
         elif view == 'devices':
+            total = max(240, body_bottom - body_top)
+            h1 = int(total * 0.46)
+            h2 = int(total * 0.27)
+            h3 = max(80, total - h1 - h2 - 72)
+            y1 = body_top
+            y2 = y1 + h1 + 36
+            y3 = y2 + h2 + 36
             if cls == 'Static':
                 all_st = [x for x in STATE['reg']['devices'] if get_class(x) == 'Static']
                 pos = all_st.index(h) if h in all_st else 0
-                half = max(80, (body_bottom - body_top - 60) // 2)
-                user32.MoveWindow(h, left, body_top + pos * (half + 32), inner, 24, True)
-            elif cid == CID_D_LIST:
-                half = max(80, (body_bottom - body_top - 60) // 2)
-                user32.MoveWindow(h, left, body_top + 28, inner, half, True)
-            elif cid == CID_D_BANS:
-                half = max(80, (body_bottom - body_top - 60) // 2)
-                user32.MoveWindow(h, left, body_top + 28 + half + 32, inner, max(60, half - 28), True)
+                yy = (y1, y2, y3)[min(pos, 2)]
+                user32.MoveWindow(h, left, yy, inner, 24, True)
+            elif cid == CID_D_ACC:
+                user32.MoveWindow(h, left, y1 + 28, inner, h1, True)
+            elif cid == CID_D_LOGIN:
+                user32.MoveWindow(h, left, y2 + 28, inner, h2, True)
+            elif cid == CID_D_AUDIT:
+                user32.MoveWindow(h, left, y3 + 28, inner, h3, True)
         elif view in ('about', 'admin'):
             cid_edit = CID_A_INFO if view == 'about' else CID_M_INFO
             if view == 'about' and cid == cid_edit:
@@ -5137,6 +5360,7 @@ def switch_view(view, load=True):
             continue
         for h in hs:
             user32.ShowWindow(h, SW_SHOW if name == view else SW_HIDE)
+    apply_permissions()
     for cid, h, text in STATE['nav']:
         set_text(h, text)
         user32.InvalidateRect(h, None, True)
@@ -5246,6 +5470,7 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_C_MEMADD: lambda: chat_group_action('member'),
             CID_C_IMG: chat_send_media,
             CID_C_CLEAR: chat_clear,
+            CID_D_NEW: admin_account_add,
             CID_D_APPROVE: lambda: device_action('approve'),
             CID_D_DENY: lambda: device_action('remove'),
             CID_D_NOTE: lambda: device_action('note'),
@@ -5256,7 +5481,6 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_D_REFRESH: load_devices,
             CID_A_USAGE: load_about, CID_A_HOME: about_home, CID_A_CHECK: load_about,
             CID_M_PW: lambda: admin_change_pw('口令码'),
-            CID_M_GUEST: lambda: admin_change_pw('访客口令'),
             CID_M_BANCFG: admin_bancfg, CID_M_LOCK: admin_lock,
             CID_M_UNLOCK: admin_unlock, CID_M_CACHE: admin_clear_cache,
             CID_M_DIAG: admin_diag, CID_M_REFRESH: load_admin,

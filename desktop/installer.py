@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 手机互传 桌面版 —— 安装器（原生对话框版，零 WebView2 依赖）
-双击运行：可默认安装或自选目录，自动生成共享文件夹与登录口令。
+双击运行：可默认安装或自选目录，创建共享文件夹；首次打开时由用户设置管理员密码。
 """
 
 import os
@@ -16,7 +16,7 @@ import string
 import native_ui
 
 APP = '手机互传'
-VER = '10.0'
+VER = '11.0'
 LAUNCHER = APP + '.exe'
 SERVICE = 'pstool-service.exe'
 
@@ -126,14 +126,13 @@ def setup_user_data():
     share = os.path.join(os.path.expanduser('~'), APP + '共享')
     os.makedirs(share, exist_ok=True)
 
-    admin_pw = rand_pw(12)
-    guest_pw = rand_pw(8)
+    admin_pw = ''
+    guest_pw = ''
     settings = os.path.join(cfg_dir, '后台设置.txt')
     if not os.path.isfile(settings):
         with open(settings, 'w', encoding='utf-8') as f:
-            f.write('# 手机互传 桌面版 自动生成\n')
-            f.write('口令码：%s\n' % admin_pw)
-            f.write('访客口令：%s\n' % guest_pw)
+            f.write('# 手机互传 桌面版：首次打开时请自行设置管理员密码\n')
+            f.write('口令码：\n')
             f.write('封禁：5 300\n')
     else:
         for line in open(settings, encoding='utf-8-sig'):
@@ -179,15 +178,14 @@ def setup_user_data():
     try:
         note = os.path.join(desktop_dir(), '手机互传-登录口令.txt')
         with open(note, 'w', encoding='utf-8-sig') as f:
-            f.write('手机互传 桌面版 登录信息\n')
+            f.write('手机互传 桌面版 使用说明\n')
             f.write('======================\n\n')
-            f.write('管理员口令：%s\n' % admin_pw)
-            f.write('访客口令：%s\n\n' % guest_pw)
+            f.write('首次打开：请自行设置管理员密码（至少 8 位）。\n')
+            f.write('访问账号：管理员可在「账号」页为指定的人创建账号、密码、备注和权限。\n')
+            f.write('访客口令：已取消，不再使用。\n\n')
             f.write('共享文件夹：%s\n\n' % share)
             f.write('手机连同一个 WiFi，浏览器打开软件窗口里显示的网址。\n')
-            f.write('口令也可在软件里的「后台设置」查看/修改。\n')
-            if find_web_settings():
-                f.write('本机网页版与桌面版共用此口令，任一边修改都会同步。\n')
+            f.write('管理员密码可在软件里的「后台设置」修改。\n')
     except OSError:
         note = ''
     return share, admin_pw, guest_pw, note
@@ -196,7 +194,7 @@ def setup_user_data():
 def kill_running():
     """安装/覆盖前结束正在运行的旧实例，避免文件占用、端口和单实例锁残留。
        只结束本产品的进程，不影响其他程序。"""
-    for name in (LAUNCHER, SERVICE):
+    for name in (LAUNCHER, SERVICE, 'desktop_app.exe'):
         try:
             subprocess.run(['taskkill', '/F', '/IM', name],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
@@ -253,11 +251,10 @@ def main():
     msg = ('安装完成！\n\n'
            '安装位置：%s\n'
            '共享文件夹：%s\n\n'
-           '管理员口令：%s\n'
-           '访客口令：%s\n\n'
-           '口令已存到桌面「手机互传-登录口令.txt」。\n'
-           '手机连同一个 WiFi，用浏览器访问软件窗口里显示的网址。\n\n'
-           '点「确定」打开软件。' % (os.path.dirname(exe), share, admin_pw, guest_pw))
+           '首次打开时请自行设置管理员密码（至少 8 位）。\n'
+           '之后可在「账号」页为指定的人创建账号、密码、备注和权限。\n'
+           '访客口令已取消。\n\n'
+           '点「确定」打开软件。' % (os.path.dirname(exe), share))
     native_ui.message(msg, '安装完成', 0x00000040)
     try:
         subprocess.Popen([exe], cwd=os.path.dirname(exe))

@@ -3,16 +3,14 @@
 """手机互传 · 一键启动辅助脚本（由根目录 启动服务.bat 调用）。
 
 它只使用标准库，负责四件事：
-1. 首次运行时在 server\\后台设置.txt 生成随机管理员口令并打印；
+1. 首次运行时在 server\\后台设置.txt 创建空白配置，由用户在网页中设置管理员密码；
 2. 找到可用端口（默认 8080，被占用时自动顺延）；
 3. 启动 server\\serve.py，并把共享目录固定为仓库下的 共享文件 文件夹；
 4. 等待服务就绪后用默认浏览器打开页面。
 """
 
 import os
-import secrets
 import socket
-import string
 import subprocess
 import sys
 import time
@@ -27,21 +25,19 @@ SHARED = os.path.join(ROOT, '共享文件')
 
 
 def ensure_config():
-    """首次运行生成本地口令配置；已有配置则不动。返回新生成的口令或 None。"""
+    """首次运行创建空白配置；已有配置则不动。返回是否为首次创建。"""
     if os.path.isfile(CONFIG):
-        return None
-    pw = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))
+        return False
     text = (
-        '# 手机互传 · 后台设置（首次启动自动生成）\n'
-        '# 把「口令码」改成你自己的强口令，保存即生效；请不要把本文件上传到公开仓库。\n'
-        '口令码：%s\n'
+        '# 手机互传 · 后台设置\n'
+        '# 首次打开网页时请自行设置管理员密码；请不要把本文件上传到公开仓库。\n'
+        '口令码：\n'
         '封禁：5 1000\n'
-        '访客口令：\n' % pw
     )
     os.makedirs(SERVER, exist_ok=True)
     with open(CONFIG, 'w', encoding='utf-8', newline='') as f:
         f.write(text)
-    return pw
+    return True
 
 
 def is_phoneshare(port):
@@ -95,11 +91,11 @@ def main():
         webbrowser.open(url)
         return 0
 
-    pw = ensure_config()
-    if pw:
+    created = ensure_config()
+    if created:
         print('=' * 58)
-        print('首次运行已生成管理员口令码：%s' % pw)
-        print('请记下它；登录和后台设置都要用，文件在：server\\后台设置.txt')
+        print('首次运行：请在自动打开的网页中自行设置管理员密码（至少 8 位）。')
+        print('之后可在“设备与设置”页创建访问账号、独立密码、备注和权限。')
         print('=' * 58)
     else:
         print('使用已有配置文件：server\\后台设置.txt')

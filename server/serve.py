@@ -368,6 +368,98 @@ def accounts_find_by_secret(secret):
     return None
 
 
+# ---------- 账号权限、登录设备与后台操作记录 ----------
+PERM_LABELS = {'view': '浏览文件', 'download': '下载文件', 'upload': '上传文件', 'message': '发送群聊'}
+PERM_ALL = tuple(PERM_LABELS)
+AUDIT_FILE = os.path.join(BASE, '后台操作记录.json')
+LOGIN_FILE = os.path.join(BASE, '账号登录记录.json')
+_record_lock = threading.Lock()
+
+
+def normalize_perms(value=None):
+    """权限统一成列表；旧账号没有权限字段时默认全部开放，兼容升级。"""
+    if value is None:
+        return list(PERM_ALL)
+    if isinstance(value, dict):
+        return [k for k in PERM_ALL if value.get(k)]
+    if isinstance(value, str):
+        value = [x.strip() for x in re.split(r'[,，\s]+', value) if x.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [k for k in PERM_ALL if k in value]
+    return []
+
+
+def account_perms(acc):
+    return normalize_perms(acc.get('perms'))
+
+
+def _record_load(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _record_save(path, rows, limit):
+    with _record_lock:
+        rows = rows[-limit:]
+        try:
+            backup_cfg(path)
+        except Exception:
+            pass
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(rows, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+
+
+def audit_add(action, detail='', actor='管理员', account_id='', ip='', devid=''):
+    row = {'t': int(time.time()), 'action': str(action)[:80], 'detail': str(detail)[:500],
+           'actor': str(actor or '管理员')[:80], 'account_id': str(account_id or ''),
+           'ip': str(ip or '')[:64], 'devid': str(devid or '')[:64]}
+    _record_save(AUDIT_FILE, _record_load(AUDIT_FILE) + [row], 1000)
+
+
+def login_add(name, ok, ip='', devid='', ua='', account_id='', detail=''):
+    info = ua_info(ua)
+    row = {'t': int(time.time()), 'name': str(name or '管理员')[:80], 'ok': bool(ok),
+           'ip': str(ip or '')[:64], 'devid': str(devid or '')[:64],
+           'os': info.get('os', ''), 'model': info.get('model', ''),
+           'browser': info.get('browser', ''), 'account_id': str(account_id or ''),
+           'detail': str(detail or '')[:200]}
+    _record_save(LOGIN_FILE, _record_load(LOGIN_FILE) + [row], 1200)
+
+
+def set_admin_password(pw):
+    """首次安装/初始化时写管理员口令；配置文件不存在也能创建。"""
+    path = settings_path()
+    if not os.path.isfile(path):
+        path = SETTINGS_FILE
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = ['# 手机互传 后台设置', '封禁：5 300']
+    out, changed = [], False
+    for line in lines:
+        label, sep, _value = line.partition('：')
+        if not sep:
+            label, sep, _value = line.partition(':')
+        if sep and label.strip() == '口令码':
+            out.append('口令码：' + pw)
+            changed = True
+        else:
+            out.append(line)
+    if not changed:
+        out.insert(0, '口令码：' + pw)
+    backup_cfg(path)
+    with open(path, 'w', encoding='utf-8', newline='') as f:
+        f.write('\n'.join(out) + '\n')
+    _auth_cache['mtime'] = None
+    return path
+
 
 def settings_path():
     """口令配置的真实来源。
@@ -390,7 +482,7 @@ MAX_GUEST_UPLOAD = 2 * 1024 ** 3  # 访客单文件上限 2GB
 ZIPDIR = os.path.join(BASE, '_zipcache')
 UPCHUNK_DIR = os.path.join(BASE, '_uploadcache')
 COOKIE = 'psauth'
-VERSION = '8.2'
+VERSION = '11.0'
 
 # ---- 登录凭证签名（v6.13）----
 # Cookie 里不再放口令本身，放的是「用本机密钥对口令做的签名」。
@@ -1586,6 +1678,14 @@ def orig_name(iid):
     return iid.split('__', 1)[1] if '__' in iid else iid
 
 
+SETUP = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>手机互传 · 首次设置</title>
+<style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f3f5f9;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;color:#1f2937}.box{background:#fff;padding:34px;border-radius:18px;box-shadow:0 12px 40px #1e293b18;width:min(420px,90vw)}h1{font-size:24px;margin:0 0 8px}p{color:#64748b;line-height:1.7;margin:0 0 20px}input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #dbe2ea;border-radius:10px;margin:6px 0 14px;font-size:15px}button{width:100%;padding:12px;border:0;border-radius:10px;background:#3568f0;color:#fff;font-size:15px;cursor:pointer}.tip{min-height:22px;color:#dc2626;font-size:13px;margin-top:10px}</style></head>
+<body><div class="box"><h1>首次使用，请设置管理员</h1><p>以后用这个管理员密码进入后台、创建账号并分配权限。请使用至少 8 位的强密码。</p>
+<form id="f"><input id="pw" type="password" placeholder="管理员密码（至少 8 位）" autocomplete="new-password"><input id="pw2" type="password" placeholder="再输入一次管理员密码" autocomplete="new-password"><button type="submit">设置并进入</button><div id="tip" class="tip"></div></form></div>
+<script>document.getElementById('f').onsubmit=async function(e){e.preventDefault();var a=document.getElementById('pw').value,b=document.getElementById('pw2').value,t=document.getElementById('tip');if(a.length<8){t.textContent='管理员密码至少 8 位';return}if(a!==b){t.textContent='两次输入的密码不一致';return}try{var r=await fetch('/api/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pass:a})});var d=await r.json();if(!d.ok){t.textContent=d.error||'设置失败';return}location.href='/'}catch(x){t.textContent='设置失败，请稍后重试'}};</script></body></html>"""
+
 LOGIN = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
@@ -1633,11 +1733,11 @@ background:color-mix(in srgb,var(--danger) 10%,transparent);border-radius:10px;p
 
 # v7.1：桌面版和网页版各用一份配置，登录页必须指对文件，否则用户拿 A 的口令登 B。
 if os.environ.get('PS_BASE_DIR'):
-    LOGIN_HINT = ('请输入口令码。网页版与桌面版共用同一口令，<br>'
-                  '在任一边「后台设置」修改即可同步，或看桌面「手机互传-登录口令.txt」。')
+    LOGIN_HINT = ('管理员留空账号并输入管理员密码；访问账号选择自己的账号名并输入账号密码。<br>'
+                  '账号由管理员在桌面版「账号」页创建并分配权限。')
     LOGIN_EDITION = '<span style="font-size:12px;font-weight:400;color:var(--sub)">桌面版</span>'
 else:
-    LOGIN_HINT = '请输入口令码。口令码在电脑上的<br>程序\\后台设置.txt 里，标注为「口令码：」那一行。'
+    LOGIN_HINT = '管理员留空账号并输入管理员密码；访问账号填写自己的账号名和密码。<br>账号由管理员创建并分配权限。'
     LOGIN_EDITION = ''
 
 # v6.19：浏览器指纹脚本。指纹与设备 Cookie 分开保存；Cookie 因换 IP / 换入口丢失时，
@@ -2140,13 +2240,6 @@ padding:4px 9px;font-size:11.5px;cursor:pointer;flex:none;white-space:nowrap}
       <div class="setrow"><input id="set-confirm-token" type="password" placeholder="确认：输入当前管理员口令码" autocomplete="current-password"></div>
     </div>
     <div class="sharecard">
-      <h3>访客口令</h3>
-      <div class="sub">给外人的另一把钥匙：能看、能传，但改不了、进不了保险箱。留空 = 关闭访客入口。下面第二行确认框请填<b>当前管理员口令码</b>，不是访客口令。</div>
-      <div class="setrow"><input id="set-guest" type="password" placeholder="新访客口令（留空 = 关闭访客入口）" autocomplete="new-password"><button class="tool" onclick="genPwd('set-guest')" title="生成强随机口令">生成</button><button class="tool" onclick="copyPwd('set-guest')" title="复制口令">复制</button><button onclick="saveSet('访客口令')">保存</button></div>
-      <div class="setrow"><input id="set-confirm-guest" type="password" placeholder="确认：输入当前管理员口令码（不是访客口令）" autocomplete="current-password"></div>
-      <div class="note" id="set-guest-note" style="border-top:0;padding-top:0"></div>
-    </div>
-    <div class="sharecard">
       <h3>封禁策略</h3>
       <div class="sub">连续输错几次、封禁多少秒。当前：<span id="set-ban-cur">—</span></div>
       <div class="setrow"><input id="set-ban" type="text" placeholder="次数 秒数，例如 5 1000" inputmode="numeric"><button onclick="saveSet('封禁')">保存</button></div>
@@ -2154,9 +2247,9 @@ padding:4px 9px;font-size:11.5px;cursor:pointer;flex:none;white-space:nowrap}
     <div class="sharecard">
       <h3>注意</h3>
       <div class="note" style="border-top:0;padding-top:0">
-        · 改口令码 / 访客口令需要<b>再输一遍当前口令码</b>，防止手机被捡走就被改密夺权。<br>
-        · 改完立即生效，正在用的手机/访客会被要求重新登录。<br>
-        · 口令别写进网址或截图外发；给外人的永远是访客口令。
+        · 修改管理员口令需要<b>再输一遍当前口令码</b>，防止手机被捡走就被改密夺权。<br>
+        · 改完立即生效，旧登录态会失效。<br>
+        · 给他人使用时，请在「设备与设置」页创建访问账号并分配权限，不要外发管理员口令。
       </div>
     </div>
   </div>
@@ -2545,6 +2638,8 @@ if (K) {
 }
 var IS_LOCAL = __IS_LOCAL__;
 var ROLE = '__ROLE__';
+var PERMS = '__PERMS__';
+function can(perm){ return ROLE !== 'guest' || (Array.isArray(PERMS) && PERMS.indexOf(perm) >= 0) }
 var LOCKDIR = '__LOCKDIR__';
 var GUESTUP = '__GUESTUP__';
 function u(x){
@@ -3432,9 +3527,12 @@ function applyRole(){
     var hu=$('homeusage'); if(hu) hu.style.display='none';
   }
   var f=$('drawerfoot');
-  if(f) f.textContent = (ROLE==='guest') ? '访客 · 可上传与下载（删除需同意）' : '管理员 · 可上传与审批';
+  if(f) f.textContent = (ROLE==='guest') ? ('访问账号 · ' + (can('upload')?'可上传':'') + (can('download')?' · 可下载':'')) : '管理员 · 可上传与审批';
   if(ROLE === 'guest'){
     ['navdev','navsec','navadm','navset','navshare','navsmb'].forEach(function(id){ var el=document.getElementById(id); if(el) el.style.display='none' });
+    if(!can('upload')){ ['btn-upload','file'].forEach(function(id){ var el=document.getElementById(id); if(el) el.style.display='none' }) }
+    if(!can('download')){ ['download-direct','download-selected'].forEach(function(id){ var el=document.getElementById(id); if(el) el.style.display='none' }) }
+    if(!can('message')){ var nc=$('navchat'); if(nc) nc.style.display='none' }
     // 访客只看自己所在组的聊天记录，不显示分组管理卡片
     var gc=$('grpcard'); if(gc) gc.style.display='none';
     var dc=$('delreqcard'); if(dc) dc.style.display='none';
@@ -3719,7 +3817,6 @@ function loadSettings(){
     if(!d || !d.ok){ toast((d&&d.error)||'读取设置失败'); return }
     $('set-ban-cur').textContent = d.maxfails + ' 次 / ' + d.locksec + ' 秒';
     $('set-ban').placeholder = '次数 秒数（当前 ' + d.maxfails + ' ' + d.locksec + '）';
-    $('set-guest-note').textContent = d.has_guest ? '当前已设置访客口令。' : '当前未开放访客入口（留空）。';
   }).catch(function(){ toast('网络错误') });
 }
 // v6.15：强随机口令生成 + 一键复制（局域网 http 下 clipboard API 不可用时自动回退）
@@ -3761,19 +3858,17 @@ function fallbackCopyPwd(v){
 function saveSet(field){
   var val, confirm='';
   if(field==='口令码'){ val=$('set-token').value; confirm=$('set-confirm-token').value }
-  else if(field==='访客口令'){ val=$('set-guest').value; confirm=$('set-confirm-guest').value }
   else if(field==='封禁'){ val=$('set-ban').value }
   if(field!=='封禁' && !val){ toast('请输入新内容'); return }
   if(field==='封禁' && !val){ toast('请输入 次数 秒数，例如 5 1000'); return }
-  if((field==='口令码' || field==='访客口令') && !confirm){ toast('请输入当前管理员口令码确认'); return }
+  if(field==='口令码' && !confirm){ toast('请输入当前管理员口令码确认'); return }
   postJson('/api/settings_set', {field: field, value: val, confirm: confirm}, function(d){
     if(d && d.ok){
-      toast(d.changed==='封禁' ? '封禁策略已更新' : (d.changed==='口令码' ? '口令码已更新，请重新登录' : (d.enabled ? '访客口令已更新' : '已关闭访客入口')));
+      toast(d.changed==='封禁' ? '封禁策略已更新' : '口令码已更新，请重新登录');
       $('set-token').value=''; $('set-token').type='password'; $('set-confirm-token').value='';
-      $('set-guest').value=''; $('set-guest').type='password'; $('set-confirm-guest').value='';
       $('set-ban').value='';
       loadSettings();
-      if(d.changed==='口令码' || d.changed==='访客口令'){ location.href='/' }
+      if(d.changed==='口令码'){ location.href='/' }
     } else { toast((d&&d.error)||'修改失败') }
   });
 }
@@ -5004,7 +5099,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._jbody = None
         self.extra_cookie = None
         self.new_dev = ''
+        self.role = 'owner'
+        self.account_name = ''
+        self.account = None
         BaseHTTPRequestHandler.handle_one_request(self)
+
+    def audit(self, action, detail=''):
+        actor = '管理员' if getattr(self, 'role', 'owner') == 'owner' else (getattr(self, 'account_name', '') or '访客')
+        audit_add(action, detail, actor=actor, account_id=(getattr(self, 'account', None) or {}).get('id', ''),
+                  ip=self.auth_ip(), devid=self.ensure_dev_id())
+
+    def can(self, perm):
+        if getattr(self, 'role', 'owner') == 'owner':
+            return True
+        acc = getattr(self, 'account', None)
+        return bool(acc and perm in account_perms(acc))
+
+    def need_perm(self, perm):
+        if self.can(perm):
+            return False
+        self.send_json({'ok': False, 'error': '当前账号没有「%s」权限' % PERM_LABELS.get(perm, perm)}, 403)
+        return True
 
     # ---------- 口令与封禁 ----------
     def given_token(self):
@@ -5024,11 +5139,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not cred:
             return ''
         token, _, _ = load_auth()
-        guest = load_guest()
         if token and member_matches(cred, token):
             return token
-        if guest and member_matches(cred, guest):
-            return guest
         for acc in accounts_load():
             if acc.get('enabled', True) and member_matches(cred, account_secret(acc)):
                 return account_secret(acc)
@@ -5155,27 +5267,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.refuse(remain, is_page)
             return False
         token, maxfails, locksec = load_auth()
-        guest = load_guest()
-        if not token and not guest:
-            return self.device_gate(ip, is_page)
+        if not token:
+            if is_page:
+                self.send_bytes(200, SETUP)
+            else:
+                self.send_json({'ok': False, 'error': '尚未设置管理员，请先完成首次设置', 'setup_required': True}, 403)
+            return False
         got = self.given_token()
         role = ''
         secret = ''
         acc_name = ''
+        acc_obj = None
         if got:
             if token and eq(got, token):
                 role, secret = 'owner', token
-            elif guest and eq(got, guest):
-                role, secret = 'guest', guest
             elif got.startswith('acc:'):
-                acc = accounts_find_by_secret(got)
-                if acc:
-                    role, secret, acc_name = 'guest', got, acc.get('name', '')
+                acc_obj = accounts_find_by_secret(got)
+                if acc_obj:
+                    role, secret, acc_name = 'guest', got, acc_obj.get('name', '')
         if role:
             FAILS.clear(ip)
             self.role = role
             self._session_secret = secret
             self.account_name = acc_name
+            self.account = acc_obj
             if is_page:
                 # 已验明身份，页面响应顺带签发登录凭证（设备待授权页也带上，批准后刷新即可进入）
                 self.extra_cookie = self.set_cookie_header()
@@ -5315,9 +5430,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         secret = getattr(self, '_session_secret', '')
         if not secret:
             token, _, _ = load_auth()
-            guest = load_guest()
             role = getattr(self, 'role', 'owner')
-            secret = token if role == 'owner' else (guest if role == 'guest' else '')
+            secret = token if role == 'owner' else ''
         if not secret:
             return {}
         return {'Set-Cookie': '%s=%s; Path=/; Max-Age=%d; SameSite=Lax; HttpOnly'
@@ -5347,16 +5461,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log('  !! 封禁中，拒绝登录 %s（剩余 %d 秒）' % (ip, remain))
             return self.need_login('尝试次数过多，已临时封禁，请 %d 秒后再试' % remain)
         token, maxfails, locksec = load_auth()
-        guest = load_guest()
+        if not token:
+            return self.send_bytes(200, SETUP)
         role = ''
         secret = ''
         acc_name = ''
+        acc_obj = None
         if k:
             if not uname:
                 if token and eq(k, token):
                     role, secret = 'owner', token
-                elif guest and eq(k, guest):
-                    role, secret = 'guest', guest
             else:
                 acc = accounts_find_by_name(uname)
                 if acc and acc.get('enabled', True):
@@ -5364,6 +5478,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if hmac.compare_digest(account_hash(salt, k), str(acc.get('hash', ''))):
                         role, secret = 'guest', account_secret(acc)
                         acc_name = acc.get('name', '')
+                        acc_obj = acc
         if not role:
             msg = '请输入口令码'
             if k:
@@ -5378,11 +5493,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     emit('pwfail', '有人输错了口令', '%s 已输错 %d 次（满 %d 次封禁）'
                          % (ip, n, maxfails), lv='warn', data={'ip': ip, 'n': n})
                     msg = '口令不正确，还可以尝试 %d 次' % max(0, maxfails - n)
+            login_add(uname or '管理员', False, ip=ip, devid=self.ensure_dev_id(),
+                      ua=self.headers.get('User-Agent'), detail='账号或密码错误')
             return self.need_login(msg)
         FAILS.clear(ip)
         self.role = role
         self._session_secret = secret
         self.account_name = acc_name
+        self.account = acc_obj
+        login_add(acc_name or '管理员', True, ip=ip, devid=self.ensure_dev_id(),
+                  ua=self.headers.get('User-Agent'), account_id=(acc_obj or {}).get('id', ''))
         if acc_name:
             try:
                 all_acc = accounts_load()
@@ -5400,6 +5520,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         return self.send_bytes(303, b'', 'text/plain; charset=utf-8',
                                dict(self.extra_cookie, Location='/'))
+
+    def api_setup_status(self):
+        token, _mf, _ls = load_auth()
+        return self.send_json({'ok': True, 'needs_setup': not bool(token)})
+
+    def api_setup(self):
+        token, maxfails, locksec = load_auth()
+        if token:
+            return self.send_json({'ok': False, 'error': '管理员已经设置，无需重复初始化'}, 409)
+        ip = self.auth_ip()
+        if not is_local_ip(ip):
+            return self.send_json({'ok': False, 'error': '首次设置只能在电脑本机完成'}, 403)
+        remain = FAILS.banned(ip)
+        if remain > 0:
+            return self.send_json({'ok': False, 'error': '尝试次数过多，请 %d 秒后再试' % remain}, 429)
+        qs = self.query()
+        pw = str(qs.get('pass') or qs.get('pw') or '').strip()
+        if len(pw) < 8:
+            return self.send_json({'ok': False, 'error': '管理员密码至少 8 位'}, 400)
+        try:
+            set_admin_password(pw)
+        except OSError as e:
+            return self.send_json({'ok': False, 'error': '保存管理员密码失败：%s' % e}, 500)
+        self.role = 'owner'
+        self._session_secret = pw
+        self.extra_cookie = self.set_cookie_header()
+        login_add('管理员', True, ip=ip, devid=self.ensure_dev_id(),
+                  ua=self.headers.get('User-Agent'), detail='首次设置管理员')
+        audit_add('首次设置管理员', '完成系统初始化', ip=ip, devid=self.ensure_dev_id())
+        return self.send_json({'ok': True})
 
     # ---------- helpers ----------
     def send_bytes(self, code, body, ctype='text/html; charset=utf-8', extra=None):
@@ -5464,7 +5614,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             # 旧版只保留 str，导致前端传来的 ids 数组被丢弃，
                             # 删除消息时接口收到空 ids 并误报「编号格式不对」。
                             data = {k: v for k, v in obj.items()
-                                    if isinstance(v, str) or (k == 'ids' and isinstance(v, list))}
+                                    if isinstance(v, str) or (k in ('ids', 'perms') and isinstance(v, list))}
                 except (UnicodeDecodeError, ValueError, OSError):
                     data = {}
             self._jbody = data
@@ -5589,6 +5739,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             u = urllib.parse.urlparse(self.path)
         else:
             u = parsed
+        if u.path == '/api/setup_status':
+            return self.api_setup_status()
         if u.path == '/api/account_names':
             # 登录页的「登录人选择」用：只回账号名，不含密码/备注等任何敏感信息
             names = [a.get('name', '') for a in accounts_load() if a.get('enabled', True)]
@@ -5598,10 +5750,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if is_page:
             token, _, _ = load_auth()
-            guest = load_guest()
             _role = getattr(self, 'role', 'owner')
-            _is_acc = bool(getattr(self, 'account_name', ''))
-            _pw = token if _role == 'owner' else ('' if _is_acc else (guest if _role == 'guest' else ''))
+            _pw = token if _role == 'owner' else ''
             _cfg = lock_load()
             _lockdir = (_cfg.get('dir') if _cfg else '') or ''
             _lockdir = _lockdir.replace('\\', '').replace('"', '').replace("'", '')
@@ -5609,6 +5759,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         .replace('__IS_LOCAL__',
                                  'true' if is_local_ip(self.auth_ip()) else 'false')
                         .replace('__ROLE__', getattr(self, 'role', 'owner'))
+                        .replace('__PERMS__', json.dumps(list(PERM_ALL) if _role == 'owner' else account_perms(getattr(self, 'account', None) or {})))
                         .replace('__K__', json.dumps(_pw))
                         .replace('__LOCKDIR__', _lockdir)
                         .replace('__GUESTUP__', GUEST_DIR))
@@ -5657,6 +5808,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.api_whoami()
         if u.path == '/api/accounts':
             return self.api_account_list()
+        if u.path == '/api/account_logins':
+            return self.api_account_logins()
+        if u.path == '/api/audit':
+            return self.api_audit()
         if u.path == '/api/root_info':
             return self.api_root_info()
         if u.path == '/api/smb_status':
@@ -5698,8 +5853,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             name = '管理员'
         else:
             name = getattr(self, 'account_name', '') or '访客'
+        acc = getattr(self, 'account', None)
         return self.send_json({'ok': True, 'role': role, 'name': name,
-                               'is_account': bool(getattr(self, 'account_name', ''))})
+                               'is_account': bool(getattr(self, 'account_name', '')),
+                               'perms': list(PERM_ALL) if role == 'owner' else account_perms(acc or {})})
 
     def api_account_list(self):
         if getattr(self, 'role', 'owner') == 'guest':
@@ -5709,8 +5866,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             items.append({'id': a.get('id', ''), 'name': a.get('name', ''),
                           'note': a.get('note', ''), 'created': int(a.get('created') or 0),
                           'last': int(a.get('last') or 0),
-                          'enabled': bool(a.get('enabled', True))})
-        return self.send_json({'ok': True, 'items': items})
+                          'enabled': bool(a.get('enabled', True)),
+                          'perms': account_perms(a)})
+        return self.send_json({'ok': True, 'items': items, 'perm_labels': PERM_LABELS})
 
     def api_account_add(self):
         if getattr(self, 'role', 'owner') == 'guest':
@@ -5730,12 +5888,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(accounts) >= 50:
             return self.send_json({'ok': False, 'error': '账号数量已达上限 50 个'}, 400)
         salt = os.urandom(8).hex()
+        perms = normalize_perms(qs.get('perms'))
         accounts.append({'id': os.urandom(6).hex(), 'name': name, 'salt': salt,
-                         'hash': account_hash(salt, pw), 'note': note,
+                         'hash': account_hash(salt, pw), 'note': note, 'perms': perms,
                          'created': int(time.time()), 'enabled': True, 'last': 0})
         accounts_save(accounts)
-        log('  -> 新建访问账号：%s' % name)
-        return self.send_json({'ok': True})
+        log('  -> 新建访问账号：%s（权限：%s）' % (name, '、'.join(PERM_LABELS[x] for x in perms) or '无'))
+        self.audit('新建账号', '%s；权限：%s' % (name, '、'.join(PERM_LABELS[x] for x in perms) or '无'))
+        return self.send_json({'ok': True, 'id': accounts[-1]['id']})
 
     def api_account_set(self):
         if getattr(self, 'role', 'owner') == 'guest':
@@ -5758,8 +5918,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if 'enabled' in qs:
             v = str(qs.get('enabled')).strip().lower()
             hit['enabled'] = v not in ('0', 'false', 'no', 'off')
+        if 'perms' in qs:
+            hit['perms'] = normalize_perms(qs.get('perms'))
         accounts_save(accounts)
-        log('  -> 修改访问账号：%s' % hit.get('name', ''))
+        changes = []
+        if qs.get('pass'):
+            changes.append('重置密码')
+        if 'note' in qs:
+            changes.append('修改备注')
+        if 'enabled' in qs:
+            changes.append('启用' if hit.get('enabled', True) else '停用')
+        if 'perms' in qs:
+            changes.append('权限：' + ('、'.join(PERM_LABELS[x] for x in account_perms(hit)) or '无'))
+        log('  -> 修改访问账号：%s（%s）' % (hit.get('name', ''), '，'.join(changes)))
+        self.audit('修改账号', '%s；%s' % (hit.get('name', ''), '，'.join(changes)))
         return self.send_json({'ok': True})
 
     def api_account_del(self):
@@ -5771,9 +5943,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         left = [a for a in accounts if a.get('id') != aid]
         if len(left) == len(accounts):
             return self.send_json({'ok': False, 'error': '账号不存在'}, 404)
+        gone = next((a for a in accounts if a.get('id') == aid), {})
         accounts_save(left)
-        log('  -> 删除访问账号：%s' % aid)
+        log('  -> 删除访问账号：%s' % gone.get('name', aid))
+        self.audit('删除账号', gone.get('name', aid))
         return self.send_json({'ok': True})
+
+    def api_account_logins(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以查看登录记录'}, 403)
+        aid = str(self.query().get('account_id') or '').strip()
+        rows = _record_load(LOGIN_FILE)
+        if aid:
+            rows = [x for x in rows if x.get('account_id') == aid]
+        rows.reverse()
+        try:
+            limit = max(1, min(500, int(self.query().get('limit', 200))))
+        except ValueError:
+            limit = 200
+        return self.send_json({'ok': True, 'items': rows[:limit]})
+
+    def api_audit(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以查看操作记录'}, 403)
+        rows = list(reversed(_record_load(AUDIT_FILE)))
+        try:
+            limit = max(1, min(500, int(self.query().get('limit', 200))))
+        except ValueError:
+            limit = 200
+        return self.send_json({'ok': True, 'items': rows[:limit]})
 
     def api_root_info(self):
         if getattr(self, 'role', 'owner') == 'guest':
@@ -5820,6 +6018,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
         log('  -> 共享目录已切换：%s' % ROOT)
+        self.audit('切换共享目录', ROOT)
         return self.send_json({'ok': True, 'path': ROOT})
 
     def api_settings(self):
@@ -5828,11 +6027,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if getattr(self, 'role', 'owner') == 'guest':
             return self.send_json({'ok': False, 'error': '只有管理员可以查看设置'}, 403)
         token, maxfails, locksec = load_auth()
-        guest = load_guest()
         return self.send_json({
             'ok': True,
             'has_token': bool(token),
-            'has_guest': bool(guest),
+            'has_guest': False,
             'maxfails': maxfails,
             'locksec': locksec,
         })
@@ -5851,7 +6049,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token, maxfails, locksec = load_auth()
 
         # 口令类修改：必须二次确认当前口令码
-        if field in ('口令码', '访客口令'):
+        if field == '访客口令':
+            return self.send_json({'ok': False, 'error': '访客口令已取消，请改为创建访问账号并分配权限'}, 400)
+
+        if field == '口令码':
             if not confirm:
                 return self.send_json({'ok': False, 'error': '请先输入当前口令码确认'}, 400)
             if not token or not eq(confirm, token):
@@ -5867,13 +6068,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({'ok': False, 'error': '写入失败：找不到「口令码」配置行'}, 500)
             sync_lock_from_password(value)   # 保险箱 hash 跟随新口令码
             log('  -> 管理员口令码已修改（%s）' % self.auth_ip())
+            self.audit('修改管理员密码', '管理员口令已更新')
             return self.send_json({'ok': True, 'changed': '口令码'})
-
-        if field == '访客口令':
-            if not write_settings('访客口令', value):
-                return self.send_json({'ok': False, 'error': '写入失败：找不到「访客口令」配置行'}, 500)
-            log('  -> 访客口令已修改（%s）' % self.auth_ip())
-            return self.send_json({'ok': True, 'changed': '访客口令', 'enabled': bool(value)})
 
         if field == '封禁':
             mf, ls = _auth_numbers(value, (maxfails, locksec))
@@ -5881,6 +6077,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not write_settings('封禁', '%d %d' % (mf, ls)):
                 return self.send_json({'ok': False, 'error': '写入失败：找不到「封禁」配置行'}, 500)
             log('  -> 封禁策略已修改为 %d 次/%d 秒（%s）' % (mf, ls, self.auth_ip()))
+            self.audit('修改安全策略', '连续输错 %d 次，封禁 %d 秒' % (mf, ls))
             return self.send_json({'ok': True, 'changed': '封禁', 'maxfails': mf, 'locksec': ls})
 
         return self.send_json({'ok': False, 'error': '未知的设置项'}, 400)
@@ -5989,6 +6186,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.send_json({'ok': False, 'error': '未知操作'}, 400)
 
     def api_list(self):
+        if self.need_perm('view'):
+            return
         qs = self.query()
         rel = qs.get('path', '')
         if self.guard_lock([rel]):
@@ -6072,6 +6271,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def api_search(self):
         """按文件名搜索（只搜文件名，不搜内容），最多返回 limit 条"""
+        if self.need_perm('view'):
+            return
         qs = self.query()
         kw = (qs.get('q') or '').strip()
         if not kw:
@@ -6120,7 +6321,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                'truncated': truncated, 'limit': limit})
 
     def api_file(self):
+        if not self.can('view') and not self.can('download'):
+            return self.send_json({'ok': False, 'error': '当前账号没有查看或下载文件权限'}, 403)
         qs = self.query()
+        if qs.get('dl') in ('1', 'yes', 'true') and self.need_perm('download'):
+            return
         if self.guard_lock([qs.get('path', '')]):
             return
         p = safe_path(qs.get('path', ''))
@@ -6139,6 +6344,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def api_zip(self):
         """下发服务端已打包好的 ZIP（支持 Range；完整发完即删除）"""
+        if self.need_perm('download'):
+            return
         sweep_zipcache()
         qs = self.query()
         token = (qs.get('token') or '').strip()
@@ -6156,6 +6363,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
 
     def api_thumb(self):
+        if self.need_perm('view'):
+            return
         qs = self.query()
         if self.guard_lock([qs.get('path', '')]):
             return
@@ -6180,6 +6389,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---------- POST ----------
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        if u.path == '/api/setup':
+            return self.api_setup()
         if u.path == '/login':
             return self.login_post()
         if u.path == '/api/dev_claim':
@@ -6187,12 +6398,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.gate(is_page=False):
             self.drain()
             return
-        guest_ok = ('/api/download', '/api/del_req', '/api/msg_send',
-                    '/api/upload', '/api/upload_init', '/api/upload_chunk')
-        if getattr(self, 'role', 'owner') == 'guest' and u.path not in guest_ok:
-            self.close_connection = True
-            self.drain()
-            return self.send_json({'ok': False, 'error': '访客只能上传、浏览与下载；删除需管理员同意'}, 403)
+        if getattr(self, 'role', 'owner') == 'guest':
+            perm = None
+            if u.path in ('/api/upload', '/api/upload_init', '/api/upload_chunk'):
+                perm = 'upload'
+            elif u.path == '/api/download':
+                perm = 'download'
+            elif u.path == '/api/msg_send':
+                perm = 'message'
+            elif u.path == '/api/del_req':
+                perm = 'view'
+            if perm and not self.can(perm):
+                self.close_connection = True
+                self.drain()
+                return self.send_json({'ok': False, 'error': '当前账号没有「%s」权限' % PERM_LABELS[perm]}, 403)
+            if not perm:
+                self.close_connection = True
+                self.drain()
+                return self.send_json({'ok': False, 'error': '当前账号没有后台管理权限'}, 403)
         if u.path == '/api/download':
             return self.api_download()
         if u.path == '/api/upload':
@@ -6663,6 +6886,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 d['devs'][devid] = rec
                 dev_save(d)
                 log('  -> 设备备注：%s' % (rec['note'] or '(已清除)'))
+                self.audit('修改设备备注', '%s：%s' % (rec.get('name', devid), rec['note'] or '(已清除)'))
                 return self.send_json({'ok': True, 'note': rec['note']})
             if action == 'remove':
                 d['devs'].pop(devid, None)
@@ -6673,6 +6897,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 d['devs'][devid] = rec
             dev_save(d)
         log('  -> 设备操作 %s （%s…）' % (action, devid[:8]))
+        self.audit('设备操作', '%s（%s）' % (action, devid[:8]))
         # v6.14：审批结果实时回给那台设备（它的页面正停在「等待管理员授权」）
         if action == 'approve':
             emit('devok', '你的设备已获授权', '管理员已允许这台设备访问，页面马上自动进入', aud='dev:' + devid, lv='ok')
@@ -6708,6 +6933,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             d['devs'][devid] = rec
             dev_save(d)
         log('  -> 设备固定 %s（%s…）' % ('开启' if action == 'pin' else '关闭', devid[:8]))
+        self.audit('固定设备', '%s %s' % ('开启' if action == 'pin' else '关闭', devid[:8]))
         return self.send_json({'ok': True, 'code': code})
 
     def api_dev_claim(self):
@@ -6784,6 +7010,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 'created': int(time.time())}
             group_save(d)
         log('  -> 新建群组 %s（%s…）' % (name, gid[:8]))
+        self.audit('新建群聊', name)
         return self.send_json({'ok': True, 'id': gid, 'dir': d['groups'][gid]['dir']})
 
     def api_group_rename(self):
@@ -6806,6 +7033,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             g['name'] = name
             group_save(d)
         log('  -> 重命名群组 %s：%s → %s' % (gid[:8], old, name))
+        self.audit('重命名群聊', '%s → %s' % (old, name))
         return self.send_json({'ok': True, 'id': gid, 'name': name})
 
     def api_group_member(self):
@@ -6835,6 +7063,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 members.remove(devid)
             group_save(d)
         log('  -> 群成员 %s：%s…（%d 人）' % (action, devid[:8], len(members)))
+        self.audit('管理群成员', '%s %s（%d 人）' % (action, devid[:8], len(members)))
         return self.send_json({'ok': True, 'count': len(members)})
 
     def api_group_del(self):
@@ -6850,6 +7079,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             name = d['groups'].pop(gid).get('name') or ''
             group_save(d)
         log('  -> 解散群组 %s（%s…）' % (name, gid[:8]))
+        self.audit('解散群聊', name)
         return self.send_json({'ok': True})
 
     def api_dev_strict(self):
@@ -6861,6 +7091,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             d['strict'] = on
             dev_save(d)
         log('  -> 设备严格模式 %s' % ('开启' if on else '关闭'))
+        self.audit('设备严格模式', '开启' if on else '关闭')
         return self.send_json({'ok': True, 'strict': on})
 
     def api_ban_list(self):
@@ -6888,6 +7119,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action == 'unban':
             FAILS.clear(ip)
             log('  -> 解封 IP %s（%s）' % (ip, self.auth_ip()))
+            self.audit('解封 IP', ip)
             return self.send_json({'ok': True, 'action': 'unban'})
         if action == 'ban':
             try:
@@ -6897,6 +7129,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sec = max(1, min(sec, 86400 * 30))
             FAILS.ban(ip, sec)
             log('  -> 手动封禁 IP %s %d 秒（%s）' % (ip, sec, self.auth_ip()))
+            self.audit('封禁 IP', '%s %d 秒' % (ip, sec))
             return self.send_json({'ok': True, 'action': 'ban', 'seconds': sec})
         return self.send_json({'ok': False, 'error': '未知操作'}, 400)
 
