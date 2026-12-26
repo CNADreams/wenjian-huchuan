@@ -730,6 +730,9 @@ def main():
                 except Exception:
                     pass
                 os._exit(0)
+            # 复用已有 8080 服务时同样必须监听 .open_request：
+            # 否则托盘常驻期间双击桌面图标写入的开窗请求无人处理，界面不会弹出。
+            threading.Thread(target=watch_open_request, args=(url,), daemon=True).start()
             icon = tray_icon(lambda: open_native_app(url), open_shared_folder, quit_shared)
             notify_stop = threading.Event()
             _notify_cfg = shared or os.path.join(CFG_DIR, '后台设置.txt')
