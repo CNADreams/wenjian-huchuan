@@ -77,6 +77,7 @@ APIS = [
     (user32.SetClipboardData, [UINT, PVOID], PVOID),
     (user32.CloseClipboard, [], BOOL),
     (gdi32.CreateFontIndirectW, [PVOID], PVOID),
+    (gdi32.GetTextExtentPoint32W, [PVOID, wintypes.LPCWSTR, INT, PVOID], BOOL),
     (gdi32.SetBkMode, [PVOID, INT], INT),
     (gdi32.SetTextColor, [PVOID, DWORD], DWORD),
     (kernel32.GetModuleHandleW, [wintypes.LPCWSTR], HINSTANCE),
@@ -107,6 +108,10 @@ class WNDCLASSEXW(ctypes.Structure):
 
 class RECT(ctypes.Structure):
     _fields_ = [('left', INT), ('top', INT), ('right', INT), ('bottom', INT)]
+
+
+class SIZE(ctypes.Structure):
+    _fields_ = [('cx', INT), ('cy', INT)]
 
 
 class MSG(ctypes.Structure):
@@ -283,6 +288,37 @@ OPENER = urllib.request.build_opener(
 )
 OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.3')]
 
+# 登录凭证持久化：与浏览器一样保存 psauth 签名 Cookie（30 天有效），
+# 存放在 AppData 配置目录，不进入源码或公开仓库。
+CFG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
+COOKIE_FILE = os.path.join(CFG_DIR, '.native_cookie')
+
+
+def load_saved_cookie():
+    try:
+        with open(COOKIE_FILE, encoding='utf-8') as f:
+            token = f.read().strip()
+        return token if len(token) > 20 else ''
+    except OSError:
+        return ''
+
+
+def save_cookie_value(token):
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(COOKIE_FILE, 'w', encoding='utf-8') as f:
+            f.write(token)
+    except OSError:
+        pass
+
+
+def clear_saved_cookie():
+    try:
+        if os.path.isfile(COOKIE_FILE):
+            os.remove(COOKIE_FILE)
+    except OSError:
+        pass
+
 
 def log_status(text):
     STATE['status'] = text
@@ -377,6 +413,10 @@ def api(method, path, data=None, ctype=None, binary=False):
     req = urllib.request.Request(url, data=data, method=method)
     if ctype:
         req.add_header('Content-Type', ctype)
+    if not any(c.name == 'psauth' for c in JAR):
+        token = load_saved_cookie()
+        if token:
+            req.add_header('Cookie', 'psauth=' + token)
     try:
         with OPENER.open(req, timeout=60) as resp:
             body = resp.read()
@@ -387,6 +427,9 @@ def api(method, path, data=None, ctype=None, binary=False):
             except (UnicodeDecodeError, ValueError):
                 return False, {'error': '服务返回内容无法解析'}, resp.headers
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            clear_saved_cookie()
+            JAR.clear()
         body = e.read()
         try:
             obj = json.loads(body.decode('utf-8'))
@@ -431,6 +474,9 @@ def login_flow(owner):
             return False
         has_auth = any(c.name == 'psauth' for c in JAR)
         if status in (200, 303) and has_auth:
+            for c in JAR:
+                if c.name == 'psauth':
+                    save_cookie_value(c.value)
             log_status('已登录：' + STATE['base'])
             return True
         msgbox('登录失败：口令不正确或尝试次数过多', TITLE, MB_OK | MB_ICONWARNING, owner)
@@ -439,6 +485,13 @@ def login_flow(owner):
 
 
 def check_auth(owner):
+    token = load_saved_cookie()
+    if token and not any(c.name == 'psauth' for c in JAR):
+        JAR.set_cookie(http.cookiejar.Cookie(
+            version=0, name='psauth', value=token, port=None, port_specified=False,
+            domain='127.0.0.1', domain_specified=True, domain_initial_dot=False,
+            path='/', path_specified=True, secure=False, expires=None,
+            discard=True, comment=None, comment_url=None, rest={}, rfc2109=False))
     ok, obj, _ = api('GET', '/api/settings')
     if ok and obj.get('ok'):
         return True
@@ -976,25 +1029,62 @@ def settings_window(owner):
         settings_window(owner)
 
 
+def button_width(text):
+    """按文字实际宽度计算按钮宽度，避免中文按钮文字被裁切或相互重叠。"""
+    return max(72, sum(14 if ord(ch) > 127 else 8 for ch in text) + 28)
+
+
+def relayout(hwnd):
+    """以客户区真实尺寸重排全部控件；不依赖 WM_SIZE 的 wParam/lParam。"""
+    if not STATE.get('addr') or not STATE.get('list') or not STATE.get('status'):
+        return
+    r = RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(r)):
+        return
+    cw, ch = r.right - r.left, r.bottom - r.top
+    if cw < 240 or ch < 160:
+        return
+    gap, btn_h = 8, 34
+    x, y, row_h = 10, 10, btn_h
+    for cid, h, text in STATE.get('buttons', []):
+        bw = button_width(text)
+        if x + bw > cw - 10 and x > 10:
+            x = 10
+            y += btn_h + 6
+            row_h += btn_h + 6
+        user32.MoveWindow(h, x, y, bw, btn_h, True)
+        x += bw + gap
+    toolbar_h = row_h + 8
+    addr_y = toolbar_h
+    list_y = addr_y + 38
+    status_h = 26
+    status_y = max(list_y + 60, ch - status_h)
+    inner_w = max(200, cw - 20)
+    user32.MoveWindow(STATE['addr'], 10, addr_y, inner_w, 28, True)
+    user32.MoveWindow(STATE['list'], 10, list_y, inner_w, max(80, status_y - list_y - 6), True)
+    user32.MoveWindow(STATE['status'], 10, status_y, inner_w, status_h, True)
+
+
 # ---------- 主窗口过程 ----------
 @WNDPROC
 def main_proc(hwnd, message, wparam, lparam):
     if message == WM_CREATE:
         STATE['hwnd'] = hwnd
-        bw, bh = 86, 34
         buttons = [
-            ('上传', CID_UPLOAD, 10), ('新建文件夹', CID_MKDIR, 102),
-            ('下载', CID_DOWNLOAD, 194), ('用系统程序打开', CID_OPEN, 286),
-            ('重命名', CID_RENAME, 408), ('删除', CID_DELETE, 500),
-            ('搜索', CID_SEARCH, 592), ('回收站', CID_RECYCLE, 684),
-            ('后台设置', CID_SETTINGS, 776), ('上级', CID_UP, 868),
-            ('还原', CID_RESTORE, 946), ('彻底删除', CID_PURGE, 1038),
-            ('网页版', CID_WEB, 1130),
+            ('上传', CID_UPLOAD), ('新建文件夹', CID_MKDIR),
+            ('下载', CID_DOWNLOAD), ('用系统程序打开', CID_OPEN),
+            ('重命名', CID_RENAME), ('删除', CID_DELETE),
+            ('搜索', CID_SEARCH), ('回收站', CID_RECYCLE),
+            ('后台设置', CID_SETTINGS), ('上级', CID_UP),
+            ('还原', CID_RESTORE), ('彻底删除', CID_PURGE),
+            ('网页版', CID_WEB),
         ]
-        for text, cid, x in buttons:
-            h = make_ctrl('Button', text, BS_PUSHBUTTON | WS_TABSTOP, x, 10, bw, bh, hwnd, cid)
+        STATE['buttons'] = []
+        for text, cid in buttons:
+            h = make_ctrl('Button', text, BS_PUSHBUTTON | WS_TABSTOP, 0, 0, 80, 34, hwnd, cid)
             if FONT:
                 user32.SendMessageW(h, WM_SETFONT, FONT, 1)
+            STATE['buttons'].append((cid, h, text))
         addr = make_ctrl('Edit', '', WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                          10, 54, 1206, 28, hwnd, CID_ADDR)
         lv = make_ctrl('SysListView32', '', LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
@@ -1007,14 +1097,12 @@ def main_proc(hwnd, message, wparam, lparam):
         STATE['list'] = lv
         STATE['status'] = status
         init_columns()
+        relayout(hwnd)
         return 0
 
     if message == WM_SIZE:
-        w = LOWORD(wparam)
-        h = HIWORD(wparam)
-        user32.MoveWindow(STATE['addr'], 10, 54, max(200, w - 20), 28, True)
-        user32.MoveWindow(STATE['list'], 10, 92, max(200, w - 20), max(120, h - 128), True)
-        user32.MoveWindow(STATE['status'], 10, h - 30, max(200, w - 20), 24, True)
+        if wparam != 1:  # SIZE_MINIMIZED
+            relayout(hwnd)
         return 0
 
     if message == WM_COMMAND:
