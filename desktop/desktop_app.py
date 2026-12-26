@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v9.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v9.1 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
+v9.1：文件磁贴与卡片列表改为内存双缓冲整幅重绘并复用单个 GDI+ 画布，修复鼠标移动时闪屏。
 v9.0：全套视觉资产重制——应用图标（app.ico 嵌入 exe 与窗口）、侧边栏品牌标、设置/分享/通知行的
       GDI+ 矢量图标、群聊头像、文件夹与扩展名徽标均改为抗锯齿矢量绘制。
 v8.9：后台设置、分享、通知、群聊改为「每行自带操作」的卡片列表；文件磁贴新增右上角「···」操作入口。
@@ -25,7 +26,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '9.0'
+VER = '9.1'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -100,6 +101,10 @@ APIS = [
     (gdi32.SetBkMode, [PVOID, INT], INT),
     (gdi32.GetStockObject, [INT], PVOID),
     (gdi32.Ellipse, [PVOID, INT, INT, INT, INT], BOOL),
+    (gdi32.CreateCompatibleDC, [PVOID], PVOID),
+    (gdi32.CreateCompatibleBitmap, [PVOID, INT, INT], PVOID),
+    (gdi32.BitBlt, [PVOID, INT, INT, INT, INT, PVOID, INT, INT, DWORD], BOOL),
+    (gdi32.DeleteDC, [PVOID], BOOL),
     (user32.SetScrollInfo, [HWND, INT, PVOID, BOOL], INT),
     (user32.GetDC, [HWND], PVOID),
     (user32.ReleaseDC, [HWND, PVOID], INT),
@@ -212,6 +217,14 @@ gdiplus.GdipFillPolygonI.restype = INT
 
 class GPPOINTI(ctypes.Structure):
     _fields_ = [('x', ctypes.c_int), ('y', ctypes.c_int)]
+
+
+def db_blit(dst_dc, mem_dc, bmp, old_bmp, w, h):
+    """把内存位图一次性拷到窗口 DC，再释放离屏资源。"""
+    gdi32.BitBlt(dst_dc, 0, 0, w, h, mem_dc, 0, 0, 0x00CC0020)
+    gdi32.SelectObject(mem_dc, old_bmp)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem_dc)
 
 
 def argb(col, a=255):
@@ -406,8 +419,9 @@ def icon_av(name):
     return {'icon': name, 'color': AV_COLORS.get(name, COL_ACCENT)}
 
 
-def draw_avatar(hdc, av, x, y, size=42):
-    """42px 行头像：矢量图标（浅色圆角底+线性图标）或文字头像（纯色圆角底+白字）。"""
+def draw_avatar(hdc, av, x, y, size=42, g=None):
+    """42px 行头像：矢量图标（浅色圆角底+线性图标）或文字头像（纯色圆角底+白字）。
+    g 可传入调用方已建好的 GDI+ 画布以复用，此时本函数不销毁它。"""
     if not av:
         return
     if isinstance(av, dict):
@@ -415,13 +429,16 @@ def draw_avatar(hdc, av, x, y, size=42):
     else:
         text, icon, col = av[0], None, av[1]
     r = size * 0.30
-    g = gp_open(hdc)
+    own = g is None
+    if own:
+        g = gp_open(hdc)
     if icon:
         if g:
             gp_round_rect(g, x, y, size, size, r, argb(blend_col(col, 0xFFFFFF, 0.88)),
                           argb(blend_col(col, 0xFFFFFF, 0.72)), 1.2)
             draw_glyph(g, icon, col, x + size / 2.0, y + size / 2.0)
-            gdiplus.GdipDeleteGraphics(g)
+            if own:
+                gdiplus.GdipDeleteGraphics(g)
         else:
             br = gdi32.CreateSolidBrush(blend_col(col, 0xFFFFFF, 0.88))
             ob = gdi32.SelectObject(hdc, br)
@@ -432,7 +449,8 @@ def draw_avatar(hdc, av, x, y, size=42):
     if g:
         gp_round_rect(g, x, y, size, size, r, argb(col),
                       argb(blend_col(col, 0x000000, 0.12)), 1.2)
-        gdiplus.GdipDeleteGraphics(g)
+        if own:
+            gdiplus.GdipDeleteGraphics(g)
     else:
         br = gdi32.CreateSolidBrush(col)
         ob = gdi32.SelectObject(hdc, br)
@@ -836,7 +854,7 @@ OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/9.0')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/9.1')]
 
 
 def load_saved_cookie():
@@ -1502,9 +1520,11 @@ def grid_more_hit(hwnd, x, y):
     return -1
 
 
-def draw_folder_icon(hdc, x, y):
+def draw_folder_icon(hdc, x, y, g=None):
     """文件夹图标：GDI+ 抗锯齿双色（深色背片 + 主色前片 + 顶部高光）。"""
-    g = gp_open(hdc)
+    own = g is None
+    if own:
+        g = gp_open(hdc)
     if not g:
         return
     gp_round_rect(g, x + 2, y + 3, 27, 20, 5.5, argb(COL_ACCENT_DK))
@@ -1512,19 +1532,23 @@ def draw_folder_icon(hdc, x, y):
     pen = gp_pen(argb(0xFFFFFF, 88), 1.6)
     gp_line(g, pen, x + 8.5, y + 13.0, x + 49.5, y + 13.0)
     gdiplus.GdipDeletePen(pen)
-    gdiplus.GdipDeleteGraphics(g)
+    if own:
+        gdiplus.GdipDeleteGraphics(g)
 
 
-def draw_ext_badge(hdc, tx, ty, tw, th, name):
+def draw_ext_badge(hdc, tx, ty, tw, th, name, g=None):
     k = kind_of(name)
     bg, fg = BADGE_COLORS.get(k, BADGE_COLORS['other'])
     bx = tx + max(0, (tw - 66) // 2)
     by = ty + max(0, (th - 66) // 2)
-    g = gp_open(hdc)
+    own = g is None
+    if own:
+        g = gp_open(hdc)
     if g:
         gp_round_rect(g, bx, by, 66, 66, 18, argb(bg),
                       argb(blend_col(fg, 0xFFFFFF, 0.76)), 1.3)
-        gdiplus.GdipDeleteGraphics(g)
+        if own:
+            gdiplus.GdipDeleteGraphics(g)
     gdi32.SetBkMode(hdc, TRANSPARENT)
     gdi32.SetTextColor(hdc, fg)
     of = gdi32.SelectObject(hdc, FONT_EXT)
@@ -1536,10 +1560,16 @@ def draw_ext_badge(hdc, tx, ty, tw, th, name):
 
 def grid_paint(hwnd):
     ps = PAINTSTRUCT()
-    hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+    hdc0 = user32.BeginPaint(hwnd, ctypes.byref(ps))
     rc = RECT()
     user32.GetClientRect(hwnd, ctypes.byref(rc))
-    cw, ch = rc.right, rc.bottom
+    cw, ch = max(1, rc.right), max(1, rc.bottom)
+    # 双缓冲：全部画到内存位图里再一次性拷贝，避免鼠标移动时逐帧闪烁
+    mem = gdi32.CreateCompatibleDC(hdc0)
+    bmp = gdi32.CreateCompatibleBitmap(hdc0, cw, ch)
+    old_bmp = gdi32.SelectObject(mem, bmp)
+    hdc = mem
+    g = gp_open(hdc)
     _fill_rect(hdc, 0, 0, cw, ch, CARD_BRUSH)
     rects, _ = grid_compute(cw)
     scroll = GRID['scroll']
@@ -1566,27 +1596,23 @@ def grid_paint(hwnd):
             fill, border, bw = rgb(248, 251, 255), rgb(190, 205, 245), 1
         else:
             fill, border, bw = COL_CARD, COL_LINE, 1
-        _g = gp_open(hdc)
-        if _g:
-            gp_round_rect(_g, l, t, r - l, b - t, 13, argb(fill), argb(border), float(bw))
-            gdiplus.GdipDeleteGraphics(_g)
+        if g:
+            gp_round_rect(g, l, t, r - l, b - t, 13, argb(fill), argb(border), float(bw))
         tx, ty, tw, th = l + 10, t + 10, (r - l) - 20, GRID_THUMB_H
-        _g2 = gp_open(hdc)
-        if _g2:
-            gp_round_rect(_g2, tx, ty, tw, th, 13, argb(COL_CARD2),
+        if g:
+            gp_round_rect(g, tx, ty, tw, th, 13, argb(COL_CARD2),
                           argb(blend_col(COL_LINE, 0xFFFFFF, 0.35)), 1.0)
-            gdiplus.GdipDeleteGraphics(_g2)
         name = e.get('name', '')
         if e.get('type') == 'dir':
-            draw_folder_icon(hdc, tx + (tw - 58) // 2, ty + (th - 46) // 2)
+            draw_folder_icon(hdc, tx + (tw - 58) // 2, ty + (th - 46) // 2, g)
         elif e.get('image'):
             rel = e.get('path') or name
             if rel in GRID['files'] or rel in GRID['bmps']:
                 img_tiles.append((rel, tx + 2, ty + 2, tw - 4, th - 4))
             else:
-                draw_ext_badge(hdc, tx, ty, tw, th, name)
+                draw_ext_badge(hdc, tx, ty, tw, th, name, g)
         else:
-            draw_ext_badge(hdc, tx, ty, tw, th, name)
+            draw_ext_badge(hdc, tx, ty, tw, th, name, g)
         gdi32.SetTextColor(hdc, COL_TXT)
         of = gdi32.SelectObject(hdc, FONT)
         nr = RECT(l + 8, t + GRID_THUMB_H + 16, r - 8, t + GRID_THUMB_H + 48)
@@ -1656,6 +1682,9 @@ def grid_paint(hwnd):
                 gdiplus.GdipDrawImageRectI(gg, ctypes.c_void_p(pcv),
                                            x + (w - dw) // 2, y + (h - dh) // 2, dw, dh)
             gdiplus.GdipDeleteGraphics(gg)
+    if g:
+        gdiplus.GdipDeleteGraphics(g)
+    db_blit(hdc0, mem, bmp, old_bmp, cw, ch)
     user32.EndPaint(hwnd, ctypes.byref(ps))
 
 
@@ -1725,10 +1754,7 @@ def grid_proc(hwnd, message, wparam, lparam):
             user32.EndPaint(hwnd, ctypes.byref(ps))
         return 0
     if message == WM_ERASEBKGND:
-        rc = RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(rc))
-        user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
-        return 1
+        return 1          # 双缓冲整幅重绘，跳过系统擦底色以避免鼠标移动时闪烁
     if message == WM_SIZE:
         try:
             grid_sync_scroll(hwnd, ctypes.c_ushort(lparam & 0xFFFF).value)
@@ -3793,10 +3819,15 @@ def cl_sync_scroll(hwnd, cw=None):
 
 def cl_paint(hwnd):
     ps = PAINTSTRUCT()
-    hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+    hdc0 = user32.BeginPaint(hwnd, ctypes.byref(ps))
     rc = RECT()
     user32.GetClientRect(hwnd, ctypes.byref(rc))
-    cw, ch = rc.right, rc.bottom
+    cw, ch = max(1, rc.right), max(1, rc.bottom)
+    mem = gdi32.CreateCompatibleDC(hdc0)
+    bmp = gdi32.CreateCompatibleBitmap(hdc0, cw, ch)
+    old_bmp = gdi32.SelectObject(mem, bmp)
+    hdc = mem
+    g = gp_open(hdc)
     _fill_rect(hdc, 0, 0, cw, ch, CARD_BRUSH)
     st = cl_state(hwnd)
     items = cl_layout(hwnd, cw)
@@ -3809,6 +3840,9 @@ def cl_paint(hwnd):
         user32.DrawTextW(hdc, st.get('empty') or '暂无内容', -1, ctypes.byref(er),
                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
         gdi32.SelectObject(hdc, old)
+        if g:
+            gdiplus.GdipDeleteGraphics(g)
+        db_blit(hdc0, mem, bmp, old_bmp, cw, ch)
         user32.EndPaint(hwnd, ctypes.byref(ps))
         return
     scroll = st['scroll']
@@ -3835,7 +3869,7 @@ def cl_paint(hwnd):
             _fill_rect(hdc, l + 1, t + 10, l + 5, b - 10, br)
             gdi32.DeleteObject(br)
         if row.get('avatar'):
-            draw_avatar(hdc, row['avatar'], CL_PAD, t + CL_PAD_Y)
+            draw_avatar(hdc, row['avatar'], CL_PAD, t + CL_PAD_Y, g=g)
         x = it['text_x']
         tw = it['text_w']
         ty = t + CL_PAD_Y
@@ -3892,6 +3926,9 @@ def cl_paint(hwnd):
             user32.DrawTextW(hdc, text, -1, ctypes.byref(rr),
                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
             gdi32.SelectObject(hdc, of)
+    if g:
+        gdiplus.GdipDeleteGraphics(g)
+    db_blit(hdc0, mem, bmp, old_bmp, cw, ch)
     user32.EndPaint(hwnd, ctypes.byref(ps))
 
 
@@ -3939,10 +3976,7 @@ def clist_proc(hwnd, message, wparam, lparam):
             user32.EndPaint(hwnd, ctypes.byref(ps))
         return 0
     if message == WM_ERASEBKGND:
-        rc = RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(rc))
-        user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
-        return 1
+        return 1          # 双缓冲整幅重绘，跳过系统擦底色以避免鼠标移动时闪烁
     if message == WM_SIZE:
         try:
             rc = RECT()
