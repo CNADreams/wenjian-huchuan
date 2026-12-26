@@ -18,7 +18,7 @@ import ctypes
 from ctypes import wintypes
 
 APP = '手机互传'
-VER = '8.7'
+VER = '8.8'
 CFG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 CFG_FILE = os.path.join(CFG_DIR, 'desktop.json')
 SERVICE_EXE = 'pstool-service.exe'

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v8.7 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v8.8 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '8.7'
+VER = '8.8'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -471,6 +471,7 @@ B_STYLE[1103] = 'default'
 CID_NAV_FILES, CID_NAV_SHARE, CID_NAV_NOTICE, CID_NAV_CHAT, CID_NAV_DEV, CID_NAV_ABOUT, CID_NAV_ADMIN = range(20001, 20008)
 CID_UPLOAD, CID_MKDIR, CID_DOWNLOAD, CID_OPEN, CID_RENAME, CID_DELETE = 1001, 1002, 1003, 1004, 1005, 1006
 CID_SEARCH, CID_RECYCLE, CID_UP, CID_RESTORE, CID_PURGE, CID_ALL, CID_ZIP, CID_REFRESH = 1007, 1008, 1009, 1010, 1011, 1015, 1016, 1017
+CID_UPBAR = 1018
 CID_ADDR, CID_STATUS, CID_LIST = 1020, 1021, 1030
 CID_INPUT_EDIT, CID_INPUT_OK, CID_INPUT_CANCEL = 1101, 1102, 1103
 CID_S_COPY, CID_S_QR, CID_S_GENPWD, CID_S_COPYPWD, CID_S_WEB, CID_S_SMB, CID_S_REFRESH = 2101, 2102, 2103, 2104, 2105, 2106, 2107
@@ -517,7 +518,7 @@ OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.7')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.8')]
 
 
 def load_saved_cookie():
@@ -714,7 +715,7 @@ def login_flow(owner):
         req = urllib.request.Request(
             STATE['base'] + '/login', data=body, method='POST',
             headers={'Content-Type': 'application/x-www-form-urlencoded',
-                     'User-Agent': 'PhoneShare-Native/8.7'})
+                     'User-Agent': 'PhoneShare-Native/8.8'})
         try:
             with op.open(req, timeout=15) as resp:
                 status = resp.status
@@ -1587,6 +1588,23 @@ def update_file_toolbar():
         h = user32.GetDlgItem(STATE['hwnd'], cid)
         if h:
             user32.ShowWindow(h, SW_SHOW if show else SW_HIDE)
+    upbar = user32.GetDlgItem(STATE['hwnd'], CID_UPBAR)
+    if upbar:
+        show_up = not rec
+        user32.ShowWindow(upbar, SW_SHOW if show_up else SW_HIDE)
+        user32.EnableWindow(upbar, bool(show_up and STATE.get('cur')))
+
+
+def go_up():
+    """返回上一级目录；已在根目录时只提示不动作。"""
+    if STATE.get('file_mode') == 'recycle':
+        return
+    cur = STATE.get('cur', '')
+    if not cur:
+        log_status('已在根目录')
+        return
+    parent = cur.rsplit('/', 1)[0] if '/' in cur else ''
+    load_dir(parent)
 
 
 def selected_files():
@@ -3084,6 +3102,7 @@ def create_views(hwnd):
             ('打包下载', CID_ZIP, 'default'), ('还原', CID_RESTORE, 'default'),
             ('彻底删除', CID_PURGE, 'danger'), ('刷新', CID_REFRESH, 'default')]:
         btn(hwnd, text, cid, 'files', style)
+    btn(hwnd, '↑ 上一级', CID_UPBAR, 'files')
     edit(hwnd, '', CID_ADDR, 'files', ES_AUTOHSCROLL)
     STATE['grid'] = reg('files', make_grid(hwnd, CID_LIST))
 
@@ -3199,6 +3218,8 @@ def relayout(hwnd):
     for h in STATE['reg'].get(view, []):
         if get_class(h) != 'Button' or not user32.IsWindowVisible(h):
             continue
+        if int(user32.GetDlgCtrlID(h)) == CID_UPBAR:
+            continue
         txt = get_text(h)
         bw = button_width(txt, 30, 78)
         if bx + bw > row_right and bx > wrap_x:
@@ -3223,10 +3244,12 @@ def relayout(hwnd):
         cls = get_class(h)
         cid = user32.GetDlgCtrlID(h)
         if cls == 'Button':
+            if cid == CID_UPBAR:
+                user32.MoveWindow(h, left, top, 92, 30, True)
             continue
         if view == 'files':
             if cid == CID_ADDR:
-                user32.MoveWindow(h, left, top, inner, 30, True)
+                user32.MoveWindow(h, left + 98, top, max(120, inner - 98), 30, True)
             elif cid == CID_LIST:
                 user32.MoveWindow(h, left, top + 40, inner, max(80, height - 40), True)
         elif view == 'share':
@@ -3379,7 +3402,7 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_DOWNLOAD: lambda: do_download(False), CID_OPEN: lambda: do_download(True),
             CID_RENAME: do_rename, CID_DELETE: do_delete,
             CID_SEARCH: do_search, CID_RECYCLE: load_deleted,
-            CID_UP: lambda: load_dir(STATE['cur'].rsplit('/', 1)[0] if '/' in STATE['cur'] else ''),
+            CID_UP: go_up, CID_UPBAR: go_up,
             CID_RESTORE: do_restore, CID_PURGE: do_purge, CID_ZIP: do_zip,
             CID_REFRESH: lambda: load_deleted() if STATE['file_mode'] == 'recycle' else load_dir(STATE['cur']),
             CID_ALL: select_all_list,
