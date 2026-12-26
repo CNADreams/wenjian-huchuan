@@ -16,7 +16,7 @@ import string
 import native_ui
 
 APP = '手机互传'
-VER = '8.8'
+VER = '8.9'
 LAUNCHER = APP + '.exe'
 SERVICE = 'pstool-service.exe'
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v8.8 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v8.9 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
-v8.7：文件页改为网页同款磁贴网格（文件夹图标/图片缩略图/类型徽标、多选、右键菜单、滚轮滚动）；
-v8.6 起：修复 64 位 NMHDR 通知解析；分享页内嵌可刷新二维码；通知与删除申请合并；重做输入对话框。
+v8.9：后台设置、分享、通知、群聊改为「每行自带操作」的卡片列表；文件磁贴新增右上角「···」操作入口，
+      顶部工具栏按选中状态显示相关动作；v8.7 起文件页为网页同款磁贴网格。
 手机端与网页端继续使用 serve.py 自带界面。
 """
 
@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '8.8'
+VER = '8.9'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -99,6 +99,8 @@ APIS = [
     (gdi32.GetStockObject, [INT], PVOID),
     (gdi32.Ellipse, [PVOID, INT, INT, INT, INT], BOOL),
     (user32.SetScrollInfo, [HWND, INT, PVOID, BOOL], INT),
+    (user32.GetDC, [HWND], PVOID),
+    (user32.ReleaseDC, [HWND, PVOID], INT),
     (user32.GetScrollInfo, [HWND, INT, PVOID], BOOL),
     (user32.GetKeyState, [INT], ctypes.c_short),
     (user32.TrackMouseEvent, [PVOID], BOOL),
@@ -482,6 +484,7 @@ CID_N_LIST, CID_N_DELREQ = 2210, 2211
 CID_C_SEND, CID_C_REFRESH, CID_C_GRPADD, CID_C_GRPRENAME, CID_C_GRPDEL = 2301, 2302, 2303, 2304, 2305
 CID_C_CLEAR, CID_C_MEMADD, CID_C_MEMDEL, CID_C_IMG = 2306, 2307, 2308, 2309
 CID_C_SCOPE, CID_C_MSG, CID_C_INPUT, CID_C_MSGS, CID_C_GROUPS = 2310, 2311, 2312, 2313, 2314
+CID_C_TITLE = 2315
 CID_D_APPROVE, CID_D_DENY, CID_D_NOTE, CID_D_PIN, CID_D_STRICT = 2401, 2402, 2403, 2404, 2405
 CID_D_UNBAN, CID_D_BAN, CID_D_REFRESH = 2406, 2407, 2408
 CID_D_LIST, CID_D_BANS = 2410, 2411
@@ -518,7 +521,7 @@ OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.8')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.9')]
 
 
 def load_saved_cookie():
@@ -984,6 +987,7 @@ def select_all_list():
         if n:
             user32.SetFocus(STATE['grid'])
         user32.InvalidateRect(STATE['grid'], None, False)
+        update_file_toolbar()
         log_status('已全选 %d 项' % n)
         return
     lv = user32.GetDlgItem(STATE['hwnd'], CID_LIST)
@@ -1171,6 +1175,18 @@ def grid_hit(hwnd, x, y):
     return -1
 
 
+def grid_more_hit(hwnd, x, y):
+    """是否落在磁贴右上角的「···」按钮上。"""
+    rc = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    rects, _ = grid_compute(rc.right)
+    yy = y + GRID['scroll']
+    for i, (l, t, r, b) in enumerate(rects):
+        if t <= yy < b and (r - 36) <= x < (r - 8) and (t + 8) <= yy < (t + 28):
+            return i
+    return -1
+
+
 def draw_folder_icon(hdc, x, y):
     br = gdi32.CreateSolidBrush(COL_ACCENT)
     old = gdi32.SelectObject(hdc, br)
@@ -1274,8 +1290,19 @@ def grid_paint(hwnd):
             user32.DrawTextW(hdc, sub, -1, ctypes.byref(sr),
                              DT_CENTER | DT_SINGLELINE | DT_NOPREFIX)
         gdi32.SelectObject(hdc, of)
+        # 右上角「···」操作入口：点击后弹出与右键相同的菜单
+        ml, mt2, mr, mb = r - 36, t + 8, r - 8, t + 28
+        hot_more = (i == GRID['hover'] or selected)
+        draw_pill(hdc, ml, mt2, mr, mb, COL_ACCENT2 if hot_more else COL_CARD2,
+                  COL_ACCENT if hot_more else COL_LINE, 12)
+        gdi32.SetTextColor(hdc, COL_ACCENT if hot_more else COL_SUB)
+        ofm = gdi32.SelectObject(hdc, FONT_BOLD)
+        dr = RECT(ml, mt2, mr, mb)
+        user32.DrawTextW(hdc, '···', -1, ctypes.byref(dr),
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        gdi32.SelectObject(hdc, ofm)
         if selected:
-            cx, cy = r - 18, t + 18
+            cx, cy = l + 20, t + 20
             brs = gdi32.CreateSolidBrush(COL_ACCENT)
             obs = gdi32.SelectObject(hdc, brs)
             gdi32.Ellipse(hdc, cx - 9, cy - 9, cx + 9, cy + 9)
@@ -1330,6 +1357,16 @@ def grid_mouse_down(hwnd, lparam):
     x, y = _lp_xy(lparam)
     user32.SetFocus(hwnd)
     idx = grid_hit(hwnd, x, y)
+    if idx >= 0 and grid_more_hit(hwnd, x, y) == idx:
+        GRID['sel'] = {idx}
+        GRID['anchor'] = idx
+        user32.InvalidateRect(hwnd, None, False)
+        update_file_toolbar()
+        try:
+            file_context_menu(idx)
+        except Exception as ex:
+            msgbox('菜单出错：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+        return
     ctrl = bool(user32.GetKeyState(VK_CONTROL) & 0x8000)
     shift = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
     if idx < 0:
@@ -1351,6 +1388,7 @@ def grid_mouse_down(hwnd, lparam):
         GRID['sel'] = {idx}
         GRID['anchor'] = idx
     user32.InvalidateRect(hwnd, None, False)
+    update_file_toolbar()
 
 
 def grid_dblclick(hwnd, lparam):
@@ -1361,6 +1399,7 @@ def grid_dblclick(hwnd, lparam):
     GRID['sel'] = {idx}
     GRID['anchor'] = idx
     user32.InvalidateRect(hwnd, None, False)
+    update_file_toolbar()
     do_file_double_click()
 
 
@@ -1472,6 +1511,7 @@ def grid_proc(hwnd, message, wparam, lparam):
         if wparam == VK_ESCAPE:
             GRID['sel'].clear()
             user32.InvalidateRect(hwnd, None, False)
+            update_file_toolbar()
             return 0
         return 0
     if message == WM_SETFOCUS or message == WM_KILLFOCUS:
@@ -1577,22 +1617,38 @@ def do_search():
 
 
 def update_file_toolbar():
+    """顶部工具栏只保留全局动作；与选中项相关的动作仅在有选中时出现。"""
     rec = STATE['file_mode'] == 'recycle'
-    for cid, show in [(CID_RESTORE, rec), (CID_PURGE, rec),
-                      (CID_UPLOAD, not rec), (CID_MKDIR, not rec),
-                      (CID_DOWNLOAD, not rec), (CID_OPEN, not rec),
-                      (CID_RENAME, not rec), (CID_DELETE, not rec),
-                      (CID_SEARCH, not rec), (CID_RECYCLE, not rec),
-                      (CID_UP, not rec), (CID_ALL, not rec),
-                      (CID_ZIP, not rec)]:
+    n = len(selected_files()) if STATE.get('grid') else 0
+    show_map = [
+        (CID_UPLOAD, not rec), (CID_MKDIR, not rec),
+        (CID_OPEN, (not rec) and n == 1),
+        (CID_DOWNLOAD, (not rec) and n >= 1),
+        (CID_ZIP, (not rec) and n >= 1),
+        (CID_RENAME, (not rec) and n == 1),
+        (CID_DELETE, (not rec) and n >= 1),
+        (CID_RESTORE, rec and n >= 1), (CID_PURGE, rec and n >= 1),
+        (CID_ALL, not rec),
+        (CID_SEARCH, not rec), (CID_RECYCLE, not rec),
+        (CID_REFRESH, True),
+    ]
+    changed = False
+    for cid, show in show_map:
         h = user32.GetDlgItem(STATE['hwnd'], cid)
         if h:
-            user32.ShowWindow(h, SW_SHOW if show else SW_HIDE)
+            was = bool(user32.IsWindowVisible(h))
+            if was != bool(show):
+                user32.ShowWindow(h, SW_SHOW if show else SW_HIDE)
+                changed = True
     upbar = user32.GetDlgItem(STATE['hwnd'], CID_UPBAR)
     if upbar:
         show_up = not rec
-        user32.ShowWindow(upbar, SW_SHOW if show_up else SW_HIDE)
-        user32.EnableWindow(upbar, bool(show_up and STATE.get('cur')))
+        if bool(user32.IsWindowVisible(upbar)) != show_up:
+            user32.ShowWindow(upbar, SW_SHOW if show_up else SW_HIDE)
+            changed = True
+        user32.EnableWindow(upbar, bool(show_up and STATE.get('cur') and STATE['file_mode'] == 'files'))
+    if changed and STATE.get('hwnd'):
+        relayout(STATE['hwnd'])
 
 
 def go_up():
@@ -1753,6 +1809,15 @@ def do_download(open_with=False):
         log_status('已保存：%s' % local)
         return
     do_zip(es)      # 多选或选中文件夹：自动打包下载
+
+
+def do_open_selected():
+    """打开当前选中项：目录直接进入，文件交系统程序（图片走内置查看器）。"""
+    e = selected_file()
+    if e and e.get('type') == 'dir' and STATE['file_mode'] != 'recycle':
+        load_dir(e.get('path') or e.get('name', ''))
+    else:
+        do_download(True)
 
 
 def do_mkdir():
@@ -2136,24 +2201,63 @@ def load_share():
     public = sh.get('public', '') if ok and sh.get('ok') else ''
     port = sh.get('port', '') if ok and sh.get('ok') else ''
     lan = 'http://127.0.0.1:%s' % port if port else STATE['base']
-    lines = [
-        '本机端口：%s' % (port or '未知'),
-        '本机访问：%s' % lan,
-        '公网地址：%s' % (public or '未开启（请运行「启动公网访问」）'),
-        '管理员口令：%s' % ('已设置' if ok2 and st.get('has_token') else '未设置'),
-        '访客口令：%s' % ('已设置' if ok2 and st.get('has_guest') else '未开启'),
-        'SMB 共享：%s（账号 %s）' % ('已开启' if ok3 and smb.get('share') else '未开启',
-                                  smb.get('account_name', '') if ok3 else ''),
-        '',
-        '提示：发给家人请使用公网地址加访客口令；地址以「启动公网访问」输出为准。',
-    ]
+    has_token = bool(ok2 and st.get('ok') and st.get('has_token'))
+    has_guest = bool(ok2 and st.get('ok') and st.get('has_guest'))
+    smb_on = bool(ok3 and smb.get('ok') and smb.get('share'))
+    acc = smb.get('account_name', '') if ok3 and smb.get('ok') else ''
     STATE['share_public'] = public
     STATE['share_lan'] = lan
-    target = public or (lan.rstrip('/') + '/')
-    lines.insert(6, '分享二维码：%s' % target)
-    set_edit_text(CID_S_INFO, '\r\n'.join(lines))
+    target = share_qr_text()
+    rows = [
+        {'key': 'public', 'avatar': ('公', chat_color('公网地址')), 'title': '公网地址',
+         'body': public or '未开启（请运行桌面上的「启动公网访问」）',
+         'desc': '发给家人朋友时使用；未开启时二维码改用本机地址',
+         'actions': ([('复制', 'primary', 'copy_addr'), ('打开网页版', 'default', 'open_web')]
+                     if public else [('复制本机地址', 'default', 'copy_lan')])},
+        {'key': 'lan', 'avatar': ('本', chat_color('本机地址')), 'title': '本机地址',
+         'body': lan, 'desc': '仅本机浏览器可访问',
+         'actions': [('复制', 'default', 'copy_lan')]},
+        {'key': 'guest', 'avatar': ('访', chat_color('访客口令')), 'title': '访客口令',
+         'body': '已设置' if has_guest else '未开启（访客暂时无法登录）',
+         'desc': '访客只能访问公开目录与访客上传，不能进入后台',
+         'actions': [('设置新口令', 'primary', 'gen_pwd'), ('口令说明', 'default', 'pwd_help')]},
+        {'key': 'token', 'avatar': ('管', chat_color('管理员口令')), 'title': '管理员口令',
+         'body': '已设置' if has_token else '未设置',
+         'desc': '修改请使用左侧「后台设置」里的管理员口令一项', 'actions': []},
+        {'key': 'smb', 'avatar': ('S', chat_color('SMB 共享')), 'title': 'SMB 共享',
+         'body': ('已开启' if smb_on else '未开启') + ('（账号 %s）' % acc if acc else ''),
+         'desc': '在局域网里用资源管理器访问共享目录',
+         'actions': [('关闭共享' if smb_on else '开启共享',
+                      'danger' if smb_on else 'primary', 'smb_toggle')]},
+        {'key': 'qr', 'avatar': ('码', chat_color('二维码')), 'title': '二维码内容',
+         'body': target, 'desc': '右侧二维码即此地址，可保存图片或点「刷新二维码」重建',
+         'actions': []},
+    ]
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_S_INFO), rows, on_action=share_row_action)
     share_refresh_qr(quiet=True)
     log_status('分享信息已刷新')
+
+
+def share_row_action(row, key):
+    if key == 'copy_addr':
+        share_copy_addr()
+    elif key == 'copy_lan':
+        lan = STATE.get('share_lan') or STATE['base']
+        if copy_to_clipboard(lan):
+            log_status('已复制本机地址：%s' % lan)
+        else:
+            msgbox('复制失败，请手动选择：\n%s' % lan, TITLE, MB_OK | MB_ICONWARNING)
+    elif key == 'open_web':
+        try:
+            os.startfile(STATE['base'] + '/')
+        except OSError as ex:
+            msgbox('打开网页版失败：%s' % ex, TITLE, MB_OK | MB_ICONWARNING)
+    elif key == 'gen_pwd':
+        share_generate_pwd()
+    elif key == 'pwd_help':
+        share_copy_pwd()
+    elif key == 'smb_toggle':
+        share_smb_toggle()
 
 
 def share_qr_text():
@@ -2328,7 +2432,7 @@ def build_notice_rows(notes, reqs):
             'text': '%s（%s，设备 %s，IP %s）' % (it.get('name', ''), it.get('type', ''),
                                             it.get('dev', ''), it.get('ip', '')),
             'state': REQ_STATE.get(it.get('state', ''), it.get('state', '')),
-            'src': it,
+            'lv': '', 'src': it,
         })
     for it in notes:
         t = int(it.get('t') or it.get('time') or 0)
@@ -2338,10 +2442,29 @@ def build_notice_rows(notes, reqs):
             'kind': 'note', 'time': t, 'time_s': fmt_time(t), 'type': '系统通知',
             'text': title + ('：' if title and body else '') + body,
             'state': LEVEL_TXT.get(it.get('lv', ''), it.get('lv', '') or '提示'),
-            'src': it,
+            'lv': it.get('lv', '') or '', 'src': it,
         })
     rows.sort(key=lambda r: (0 if r['state'] == '待审批' else 1, -(r['time'] or 0)))
     return rows
+
+
+def notice_badge(row):
+    """行尾状态标签：待审批/已允许/已拒绝，系统通知按级别着色。"""
+    if row.get('kind') == 'req':
+        st = row.get('state', '')
+        if st == '待审批':
+            return (st, COL_WARN, COL_WARN2)
+        if st == '已允许':
+            return (st, COL_OK, COL_OK2)
+        return (st, COL_DANGER, COL_DANGER2)
+    lv = row.get('lv', '')
+    if lv == 'ok':
+        return ('成功', COL_OK, COL_OK2)
+    if lv == 'warn':
+        return ('警告', COL_WARN, COL_WARN2)
+    if lv in ('err', 'bad', 'danger'):
+        return ('错误', COL_DANGER, COL_DANGER2)
+    return ('提示', COL_ACCENT, COL_ACCENT2)
 
 
 def load_notice():
@@ -2351,8 +2474,19 @@ def load_notice():
     reqs = (list(dr.get('pending', [])) + list(dr.get('recent', []))) if ok2 and dr.get('ok') else []
     STATE['delreq'] = reqs
     STATE['notice_rows'] = build_notice_rows(STATE['notes'], reqs)
-    rows = [(r['time_s'], r['type'], r['text'], r['state']) for r in STATE['notice_rows']]
-    n = fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_N_LIST), rows)
+    rows = []
+    for i, r in enumerate(STATE['notice_rows']):
+        is_req = r['kind'] == 'req'
+        pending = is_req and r['state'] == '待审批'
+        acts = [('允许删除', 'primary', 'approve'), ('拒绝删除', 'danger', 'reject')] if pending else []
+        rows.append({
+            'key': 'n%d' % i, 'title': r['type'], 'meta': r['time_s'], 'body': r['text'],
+            'avatar': ('申' if is_req else '通', COL_WARN if is_req else COL_ACCENT),
+            'badge': None if pending else notice_badge(r),
+            'actions': acts, 'selectable': True, '_row': r,
+        })
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_N_LIST), rows,
+           on_action=notice_row_action, empty='暂时没有通知或删除申请')
     try:
         post('/api/badge_seen')
     except Exception:
@@ -2361,94 +2495,180 @@ def load_notice():
     log_status('通知 %d 条 · 删除申请 %d 条（待审批 %d 条）' % (len(STATE['notes']), len(reqs), pend))
 
 
-def notice_delreq(action):
-    lv = user32.GetDlgItem(STATE['hwnd'], CID_N_LIST)
-    row = lv_selected(lv, STATE['notice_rows'])
-    if not row or row.get('kind') != 'req' or row.get('state') != '待审批':
-        msgbox('请先在列表中选中一条状态为「待审批」的删除申请', TITLE, MB_OK | MB_ICONWARNING)
+def notice_row_action(row, key):
+    src = row.get('_row', {})
+    if src.get('kind') != 'req':
         return
-    ok, obj, _ = post('/api/del_req_set', id=row['src'].get('id', ''), action=action)
+    ok, obj, _ = post('/api/del_req_set', id=src['src'].get('id', ''), action=key)
     if not ok or not obj.get('ok'):
         show_error('审批失败', obj)
         return
-    log_status('已%s删除申请' % ('允许' if action == 'approve' else '拒绝'))
+    log_status('已%s删除申请' % ('允许' if key == 'approve' else '拒绝'))
     load_notice()
 
 
 # ---------- 群聊视图 ----------
+CHAT_COLORS = [rgb(53, 104, 240), rgb(30, 158, 90), rgb(217, 130, 43), rgb(107, 70, 229),
+               rgb(221, 71, 71), rgb(12, 144, 168), rgb(196, 84, 160), rgb(92, 110, 140)]
+
+
+def chat_color(name):
+    s = str(name or '')
+    if not s:
+        return CHAT_COLORS[0]
+    return CHAT_COLORS[sum(ord(c) for c in s) % len(CHAT_COLORS)]
+
+
+def text_extent(hdc, text, font):
+    old = gdi32.SelectObject(hdc, font)
+    sz = wintypes.SIZE()
+    s = str(text or '')
+    gdi32.GetTextExtentPoint32W(hdc, s, len(s), ctypes.byref(sz))
+    gdi32.SelectObject(hdc, old)
+    return int(sz.cx)
+
+
+def chat_scope_info(scope=None):
+    """返回当前会话的 (名称, 副标题, 专属颜色)，用于标题栏与列表配色。"""
+    if scope is None:
+        scope = STATE.get('scope', '')
+    msgs = STATE.get('chats', [])
+    if scope == 'me':
+        return ('管理员私密', '仅管理员可见 · %d 条消息'
+                % sum(1 for m in msgs if m.get('scope') == 'me'), CHAT_COLORS[5])
+    if scope.startswith('g'):
+        gid = scope[1:]
+        g = next((x for x in STATE.get('groups', []) if x.get('id') == gid), None)
+        if g:
+            return (g.get('name', '群聊'), '%d/%d 人 · %d 条消息'
+                    % (g.get('count', 0), g.get('max', 50),
+                       sum(1 for m in msgs if m.get('scope') == scope)),
+                    chat_color(g.get('name', '')))
+        return ('群聊', '该群已不存在', COL_SUB)
+    return ('公开群聊', '所有设备可见 · %d 条消息'
+            % sum(1 for m in msgs if m.get('scope', '') == ''), CHAT_COLORS[0])
+
+
+def chat_convs():
+    convs = [{'scope': '', 'name': '公开群聊', 'sub': '所有设备可见'},
+             {'scope': 'me', 'name': '管理员私密', 'sub': '仅管理员可见'}]
+    for g in STATE.get('groups', []):
+        convs.append({'scope': 'g' + g.get('id', ''), 'name': g.get('name', '群聊'),
+                      'sub': '成员 %d/%d 人' % (g.get('count', 0), g.get('max', 50))})
+    return convs
+
+
 def load_chat():
     ok, ms, _ = api('GET', '/api/msgs')
     ok2, gr, _ = api('GET', '/api/group_list')
     STATE['chats'] = list(ms.get('msgs', [])) if ok and ms.get('ok') else []
     STATE['groups'] = list(gr.get('groups', [])) if ok2 and gr.get('ok') else []
-    scopes = [('', '公开群聊'), ('me', '管理员私密')] + \
-             [('g' + g.get('id', ''), '群：' + g.get('name', '')) for g in STATE['groups']]
-    lb = user32.GetDlgItem(STATE['hwnd'], CID_C_SCOPE)
-    glb = user32.GetDlgItem(STATE['hwnd'], CID_C_GROUPS)
-    user32.SendMessageW(lb, LB_RESETCONTENT, 0, None)
-    user32.SendMessageW(glb, LB_RESETCONTENT, 0, None)
-    STATE['scope_names'] = []
-    for i, (code, label) in enumerate(scopes):
-        user32.SendMessageW(lb, LB_ADDSTRING, 0, ctypes.c_wchar_p(label))
-        user32.SendMessageW(lb, LB_SETITEMDATA, i, i)
-        STATE['scope_names'].append((code, label))
-    for i, g in enumerate(STATE['groups']):
-        user32.SendMessageW(glb, LB_ADDSTRING, 0, ctypes.c_wchar_p('%s（%d/%d 人）'
-                            % (g.get('name', ''), g.get('count', 0), g.get('max', 50))))
-        user32.SendMessageW(glb, LB_SETITEMDATA, i, i)
-    # 当前范围没有消息时，自动切到第一个有消息的范围，避免看起来空白
-    codes = [code for code, _ in STATE['scope_names']]
+    convs = chat_convs()
+    codes = [c['scope'] for c in convs]
     if STATE.get('scope') not in codes:
         STATE['scope'] = ''
+    # 当前会话没有任何消息时，自动切到第一个有消息的会话，避免一进来是空白
     if not any(m.get('scope', '') == STATE['scope'] for m in STATE['chats']):
-        for i, (code, label) in enumerate(STATE['scope_names']):
-            if any(m.get('scope', '') == code for m in STATE['chats']):
-                STATE['scope'] = code
-                user32.SendMessageW(lb, LB_SETCURSEL, i, 0)
+        for c in convs:
+            if any(m.get('scope', '') == c['scope'] for m in STATE['chats']):
+                STATE['scope'] = c['scope']
                 break
+    rows = []
+    for c in convs:
+        cnt = sum(1 for m in STATE['chats'] if m.get('scope', '') == c['scope'])
+        rows.append({'key': c['scope'], 'avatar': (c['name'][:1], chat_color(c['name'])),
+                     'title': c['name'], 'body': c['sub'], 'meta': '%d 条' % cnt,
+                     'actions': [], 'selectable': True})
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_C_SCOPE), rows,
+           on_pick=chat_pick_scope, sel=STATE['scope'])
+    update_chat_header()
     render_chat_msgs()
-    log_status('消息 %d 条 · 群组 %d 个' % (len(STATE['chats']), len(STATE['groups'])))
+    log_status('消息 %d 条 · 会话 %d 个' % (len(STATE['chats']), len(rows)))
+
+
+def chat_pick_scope(row):
+    STATE['scope'] = row.get('key', '')
+    h = user32.GetDlgItem(STATE['hwnd'], CID_C_SCOPE)
+    if h:
+        st = cl_state(h)
+        st['sel'] = STATE['scope']
+        user32.InvalidateRect(h, None, False)
+    update_chat_header()
+    render_chat_msgs()
+    name, sub, _c = chat_scope_info()
+    log_status('已切换到「%s」· %s' % (name, sub))
+
+
+def update_chat_header():
+    """群操作按钮只在选中具体群时出现；标题栏重绘为当前会话名称与专属颜色。"""
+    sc = STATE.get('scope', '')
+    is_group = sc.startswith('g')
+    for cid, show in [(CID_C_GRPRENAME, is_group), (CID_C_MEMADD, is_group),
+                      (CID_C_GRPDEL, is_group), (CID_C_CLEAR, True)]:
+        h = user32.GetDlgItem(STATE['hwnd'], cid)
+        if h:
+            user32.ShowWindow(h, SW_SHOW if show else SW_HIDE)
+    h = user32.GetDlgItem(STATE['hwnd'], CID_C_TITLE)
+    if h:
+        user32.InvalidateRect(h, None, True)
+    relayout(STATE['hwnd'])
 
 
 def render_chat_msgs():
     scope = STATE.get('scope', '')
-    blocks = []
+    rows = []
     for m in STATE['chats']:
         ms = m.get('scope', '')
-        if scope == 'me' and ms != 'me':
-            continue
-        if scope.startswith('g') and ms != scope:
-            continue
-        if not scope and (ms == 'me' or ms.startswith('g')):
+        if scope == 'me':
+            if ms != 'me':
+                continue
+        elif scope.startswith('g'):
+            if ms != scope:
+                continue
+        elif ms == 'me' or ms.startswith('g'):
             continue
         text = str(m.get('text', '') or '').strip()
         att = m.get('file') or {}
-        att_line = ''
+        desc = ''
         if att.get('name'):
             tag = '图片' if att.get('kind') == 'image' else ('视频' if att.get('kind') == 'video' else '附件')
-            att_line = '[' + tag + '] ' + str(att.get('name'))
-        body = text + ('\r\n' if text and att_line else '') + att_line
-        if not body:
+            desc = '[%s] %s' % (tag, att.get('name'))
+        if not text and not desc:
             continue
-        blocks.append('[%s] %s：\r\n%s' % (fmt_time(m.get('t')), m.get('name', '未知'), body))
-    full = '\r\n\r\n'.join(blocks)
-    if not full:
-        full = '（当前消息范围暂无消息）'
-    set_edit_text(CID_C_MSG, full)
+        sender = str(m.get('name', '') or '未知')
+        rows.append({'key': 'm%s' % m.get('id', len(rows)),
+                     'avatar': (sender[:1], chat_color(sender)),
+                     'title': sender, 'meta': fmt_time(m.get('t')), 'body': text,
+                     'desc': desc, 'actions': [], 'selectable': False})
     h = user32.GetDlgItem(STATE['hwnd'], CID_C_MSG)
     if h:
-        user32.SendMessageW(h, EM_SETSEL, len(full), len(full))
-        user32.SendMessageW(h, EM_SCROLLCARET, 0, 0)
+        cl_set(h, rows, empty='这个会话还没有消息，在下方输入框发一条吧')
+        cl_scroll_to_bottom(h)
 
 
-def chat_scope_changed():
-    lb = user32.GetDlgItem(STATE['hwnd'], CID_C_SCOPE)
-    idx = user32.SendMessageW(lb, LB_GETCURSEL, 0, None)
-    if 0 <= idx < len(STATE['scope_names']):
-        STATE['scope'] = STATE['scope_names'][idx][0]
-    else:
-        STATE['scope'] = ''
-    render_chat_msgs()
+def draw_chat_title(dis):
+    hdc = dis.hDC
+    r = dis.rcItem
+    _fill_rect(hdc, r.left, r.top, r.right, r.bottom, CARD_BRUSH)
+    name, sub, color = chat_scope_info()
+    gdi32.SetBkMode(hdc, TRANSPARENT)
+    br = gdi32.CreateSolidBrush(color)
+    ob = gdi32.SelectObject(hdc, br)
+    gdi32.Ellipse(hdc, r.left + 2, r.top + 10, r.left + 16, r.top + 24)
+    gdi32.SelectObject(hdc, ob)
+    gdi32.DeleteObject(br)
+    gdi32.SetTextColor(hdc, COL_TXT)
+    of = gdi32.SelectObject(hdc, FONT_BOLD)
+    nw = text_extent(hdc, name, FONT_BOLD)
+    user32.DrawTextW(hdc, name, -1,
+                     ctypes.byref(RECT(r.left + 22, r.top, r.left + 24 + nw, r.bottom)),
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    gdi32.SelectObject(hdc, FONT_SMALL)
+    gdi32.SetTextColor(hdc, COL_SUB)
+    user32.DrawTextW(hdc, sub, -1,
+                     ctypes.byref(RECT(r.left + 30 + nw, r.top, r.right, r.bottom)),
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    gdi32.SelectObject(hdc, of)
 
 
 def chat_send():
@@ -2467,7 +2687,7 @@ def chat_send_media():
     """向当前选中的群发送图片或视频：先上传到群文件夹，再发带附件的消息。"""
     scope = STATE.get('scope', '')
     if not scope.startswith('g'):
-        msgbox('请先在左侧「消息范围」里选择一个群，再发送图片或视频', TITLE, MB_OK | MB_ICONWARNING)
+        msgbox('请先在左侧「会话」里选择一个群，再发送图片或视频', TITLE, MB_OK | MB_ICONWARNING)
         return
     gid = scope[1:]
     grp = next((g for g in STATE['groups'] if g.get('id') == gid), None)
@@ -2519,15 +2739,15 @@ def chat_group_action(action):
             return
         ok, obj, _ = post('/api/group_add', name=name)
     else:
-        lb = user32.GetDlgItem(STATE['hwnd'], CID_C_GROUPS)
-        idx = user32.SendMessageW(lb, LB_GETCURSEL, 0, None)
-        if idx < 0 or idx >= len(STATE['groups']):
-            msgbox('请先选中一个群', TITLE, MB_OK | MB_ICONWARNING)
+        scope = STATE.get('scope', '')
+        grp = next((g for g in STATE.get('groups', [])
+                    if scope == 'g' + g.get('id', '')), None) if scope.startswith('g') else None
+        if not grp:
+            msgbox('请先在左侧「会话」里选择一个群', TITLE, MB_OK | MB_ICONWARNING)
             return
-        gid = STATE['groups'][idx].get('id', '')
+        gid = grp.get('id', '')
         if action == 'rename':
-            name = input_box(STATE['hwnd'], '重命名群聊', '输入新群名称：',
-                             STATE['groups'][idx].get('name', ''))
+            name = input_box(STATE['hwnd'], '重命名群聊', '输入新群名称：', grp.get('name', ''))
             if not name:
                 return
             ok, obj, _ = post('/api/group_rename', id=gid, name=name)
@@ -2668,19 +2888,64 @@ def load_admin():
     ok, st, _ = api('GET', '/api/settings')
     ok2, sh, _ = api('GET', '/api/share_info')
     ok3, dl, _ = api('GET', '/api/dev_list')
-    lines = [
-        '管理员口令：%s' % ('已设置' if ok and st.get('has_token') else '未设置'),
-        '访客口令：%s' % ('已设置' if ok and st.get('has_guest') else '未开启'),
-        '安全策略：连续输错 %s 次后封禁 %s 秒'
-        % (st.get('maxfails', '?') if ok else '?', st.get('locksec', '?') if ok else '?'),
-        '设备严格模式：%s' % ('开启' if ok3 and dl.get('strict') else '关闭'),
-        '本机端口：%s' % (sh.get('port', '?') if ok2 else '?'),
-        '公网地址：%s' % (sh.get('public') or '未开启'),
-        '',
-        '更多管理操作（封禁名单、群成员、设备审批）可在对应视图中完成。',
+    has_token = bool(ok and st.get('ok') and st.get('has_token'))
+    has_guest = bool(ok and st.get('ok') and st.get('has_guest'))
+    maxfails = st.get('maxfails', '?') if ok and st.get('ok') else '?'
+    locksec = st.get('locksec', '?') if ok and st.get('ok') else '?'
+    strict = bool(ok3 and dl.get('ok') and dl.get('strict'))
+    port = sh.get('port', '?') if ok2 and sh.get('ok') else '?'
+    public = (sh.get('public') or '未开启') if ok2 and sh.get('ok') else '?'
+    rows = [
+        {'key': 'pw', 'title': '管理员口令', 'body': '已设置' if has_token else '未设置',
+         'desc': '进入桌面版与后台管理需要验证；修改前需输入当前口令',
+         'avatar': ('管', chat_color('管理员口令')), 'actions': [('修改口令', 'primary', 'pw')]},
+        {'key': 'guest', 'title': '访客口令', 'body': '已设置' if has_guest else '未开启',
+         'desc': '访客凭此口令访问公开目录与访客上传，不能进入后台',
+         'avatar': ('访', chat_color('访客口令')), 'actions': [('修改口令', 'default', 'guest')]},
+        {'key': 'bancfg', 'title': '安全策略',
+         'body': '连续输错 %s 次后封禁 %s 秒' % (maxfails, locksec),
+         'desc': '按 IP 限制口令的连续错误尝试',
+         'avatar': ('策', chat_color('安全策略')), 'actions': [('修改策略', 'default', 'bancfg')]},
+        {'key': 'strict', 'title': '设备严格模式', 'body': '已开启' if strict else '已关闭',
+         'desc': '开启后新设备需要管理员允许才能访问',
+         'avatar': ('设', chat_color('设备严格模式')), 'actions': [('查看状态', 'default', 'strict')]},
+        {'key': 'lock', 'title': '私人空间', 'body': '可立即上锁，或凭管理员口令解锁',
+         'desc': '上锁后进入私人空间需要重新输入口令',
+         'avatar': ('私', chat_color('私人空间')),
+         'actions': [('锁定', 'default', 'lock'), ('解锁', 'primary', 'unlock')]},
+        {'key': 'cache', 'title': '缩略图缓存', 'body': '清理本机缩略图缓存目录',
+         'desc': '清理后图片首次显示会重新生成缩略图',
+         'avatar': ('缓', chat_color('缩略图缓存')), 'actions': [('清理缓存', 'default', 'cache')]},
+        {'key': 'diag', 'title': '本机环境', 'body': '一键检测并修复运行环境',
+         'desc': '调用本机的「一键检测修复」脚本',
+         'avatar': ('检', chat_color('本机环境')),
+         'actions': [('一键检测修复', 'primary', 'diag')]},
+        {'key': 'port', 'title': '本机端口', 'body': str(port), 'avatar': ('端', chat_color('本机端口')),
+         'desc': '桌面端、网页端、手机端共用此端口', 'actions': []},
+        {'key': 'public', 'title': '公网地址', 'body': public,
+         'desc': '由桌面上的「启动公网访问」提供', 'avatar': ('网', chat_color('公网地址')), 'actions': []},
     ]
-    set_edit_text(CID_M_INFO, '\r\n'.join(lines))
+    cl_set(user32.GetDlgItem(STATE['hwnd'], CID_M_INFO), rows, on_action=admin_row_action)
     log_status('后台设置已刷新')
+
+
+def admin_row_action(row, key):
+    if key == 'pw':
+        admin_change_pw('口令码')
+    elif key == 'guest':
+        admin_change_pw('访客口令')
+    elif key == 'bancfg':
+        admin_bancfg()
+    elif key == 'strict':
+        device_strict()
+    elif key == 'lock':
+        admin_lock()
+    elif key == 'unlock':
+        admin_unlock()
+    elif key == 'cache':
+        admin_clear_cache()
+    elif key == 'diag':
+        admin_diag()
 
 
 def admin_change_pw(field):
@@ -3004,15 +3269,18 @@ def open_popup_menu(owner, items):
             cb()
 
 
-def file_context_menu():
+def file_context_menu(hit_idx=None):
     """文件磁贴右键菜单：按选中项类型与数量给出网页端等价操作。"""
     grid = STATE.get('grid')
     if not grid:
         return
-    pt = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(pt))
-    user32.ScreenToClient(grid, ctypes.byref(pt))
-    hit = grid_hit(grid, pt.x, pt.y)
+    if hit_idx is None:
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.ScreenToClient(grid, ctypes.byref(pt))
+        hit = grid_hit(grid, pt.x, pt.y)
+    else:
+        hit = hit_idx
     entries = STATE['entries']
     if 0 <= hit < len(entries) and hit not in GRID['sel']:
         GRID['sel'] = {hit}
@@ -3050,6 +3318,496 @@ def file_context_menu():
                      ('sep', None, 'sep'),
                      ('删除（移入回收站）', do_delete, 'danger')]
     open_popup_menu(STATE['hwnd'], items)
+
+
+# ---------- 通用卡片列表（每一行自带操作按钮，仿网页端列表样式） ----------
+DT_CALCRECT = 0x0400
+DT_RIGHT = 0x00000002
+CL_PAD = 14
+CL_ROW_GAP = 10
+CL_PAD_Y = 11
+CL_AV = 42
+COL_WARN = rgb(190, 110, 20)
+COL_WARN2 = rgb(255, 241, 227)
+COL_OK = rgb(24, 140, 80)
+COL_OK2 = rgb(226, 246, 234)
+CL = {}
+
+
+def cl_state(hwnd):
+    st = CL.get(hwnd)
+    if st is None:
+        st = CL[hwnd] = {'rows': [], 'on_action': None, 'on_pick': None, 'on_dbl': None,
+                         'sel': None, 'hover': -1, 'hot': None, 'pressed': None,
+                         'scroll': 0, 'layout': [], 'content_h': 0, 'cw': 0,
+                         'empty': '暂无内容', 'tracking': False}
+    return st
+
+
+def cl_text_w(hdc, text, font):
+    if not text:
+        return 0
+    old = gdi32.SelectObject(hdc, font)
+    sz = wintypes.SIZE()
+    s = str(text)
+    gdi32.GetTextExtentPoint32W(hdc, s, len(s), ctypes.byref(sz))
+    gdi32.SelectObject(hdc, old)
+    return int(sz.cx)
+
+
+def cl_text_h(hdc, text, width, font):
+    if not text:
+        return 0
+    old = gdi32.SelectObject(hdc, font)
+    rc = RECT(0, 0, max(24, int(width)), 0)
+    user32.DrawTextW(hdc, str(text), -1, ctypes.byref(rc), DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT)
+    gdi32.SelectObject(hdc, old)
+    return max(0, rc.bottom - rc.top)
+
+
+def act_pill_colors(style, hot):
+    if style == 'primary':
+        c = COL_ACCENT_DK if hot else COL_ACCENT
+        return c, c
+    if style == 'danger':
+        return (rgb(250, 214, 214) if hot else COL_DANGER2), COL_DANGER_LINE
+    return (COL_ACCENT2 if hot else COL_CARD), (COL_ACCENT if hot else COL_LINE)
+
+
+def act_pill_text(style, hot):
+    if style == 'primary':
+        return COL_CARD
+    if style == 'danger':
+        return COL_DANGER
+    return COL_ACCENT if hot else COL_TXT
+
+
+def cl_actions_width(actions):
+    w = 0
+    for i, a in enumerate(actions):
+        w += button_width(a[0], 22, 54)
+        if i:
+            w += 8
+    return w
+
+
+def cl_layout(hwnd, cw):
+    st = cl_state(hwnd)
+    rows = st['rows']
+    hdc = user32.GetDC(hwnd)
+    items = []
+    y = CL_PAD
+    right = max(120, cw - CL_PAD)
+    for i, r in enumerate(rows):
+        av = r.get('avatar')
+        av_w = (CL_AV + 12) if av else 0
+        left = CL_PAD + av_w
+        actions = r.get('actions') or []
+        aw = cl_actions_width(actions)
+        meta = str(r.get('meta') or '')
+        mw = cl_text_w(hdc, meta, FONT_SMALL) if meta else 0
+        badge = r.get('badge')
+        bw = (cl_text_w(hdc, badge[0], FONT_SMALL) + 20) if badge else 0
+        rc_w = 0
+        if actions:
+            rc_w = aw
+        elif badge:
+            rc_w = bw
+        rc_w = max(rc_w, mw)
+        rc_h = 0
+        if meta:
+            rc_h += 18
+        if actions:
+            rc_h += (6 if meta else 0) + 28
+        elif badge:
+            rc_h += (6 if meta else 0) + 22
+        text_w = max(120, right - left - (rc_w + 16 if rc_w else 0))
+        title = str(r.get('title') or '')
+        body = str(r.get('body') or '')
+        desc = str(r.get('desc') or '')
+        th = cl_text_h(hdc, title, text_w, FONT_BOLD) if title else 0
+        bh = cl_text_h(hdc, body, text_w, FONT) if body else 0
+        dh = cl_text_h(hdc, desc, text_w, FONT_SMALL) if desc else 0
+        content_h = th + ((bh + 2) if bh else 0) + ((dh + 4) if dh else 0)
+        inner_h = max(content_h, rc_h, (CL_AV if av else 0), 24)
+        h_row = inner_h + CL_PAD_Y * 2
+        item = {'idx': i, 'row': r, 'rect': (CL_PAD, y, right, y + h_row),
+                'text_x': left, 'text_w': text_w, 'content_h': content_h,
+                'th': th, 'bh': bh, 'dh': dh,
+                'act_rects': [], 'badge_rect': None, 'meta_rect': None}
+        rx = right - rc_w
+        ry = y + CL_PAD_Y
+        if meta:
+            item['meta_rect'] = (rx, ry, right, ry + 18)
+            ry += 24
+        elif rc_h and rc_h < inner_h:
+            ry = y + (h_row - rc_h) // 2
+        if actions:
+            ax = rx
+            for text, style, key in actions:
+                w = button_width(text, 22, 54)
+                item['act_rects'].append(((ax, ry, ax + w, ry + 28), key, style, text))
+                ax += w + 8
+        elif badge:
+            item['badge_rect'] = (rx + rc_w - bw, ry, right, ry + 22)
+        items.append(item)
+        y += h_row + CL_ROW_GAP
+    user32.ReleaseDC(hwnd, hdc)
+    st['layout'] = items
+    st['cw'] = cw
+    st['content_h'] = (y - CL_ROW_GAP + CL_PAD) if rows else 0
+    return items
+
+
+def cl_sync_scroll(hwnd, cw=None):
+    st = cl_state(hwnd)
+    rc = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    cw = rc.right if cw is None else cw
+    cl_layout(hwnd, cw)
+    page = max(1, rc.bottom - rc.top)
+    max_scroll = max(0, st['content_h'] - page)
+    st['scroll'] = max(0, min(max_scroll, st['scroll']))
+    si = SCROLLINFO()
+    si.cbSize = ctypes.sizeof(SCROLLINFO)
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS
+    si.nMin = 0
+    si.nMax = max(0, st['content_h'] - 1)
+    si.nPage = page
+    si.nPos = st['scroll']
+    user32.SetScrollInfo(hwnd, SB_VERT, ctypes.byref(si), True)
+    return page, max_scroll
+
+
+def cl_paint(hwnd):
+    ps = PAINTSTRUCT()
+    hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+    rc = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    cw, ch = rc.right, rc.bottom
+    _fill_rect(hdc, 0, 0, cw, ch, CARD_BRUSH)
+    st = cl_state(hwnd)
+    items = cl_layout(hwnd, cw)
+    rows = st['rows']
+    gdi32.SetBkMode(hdc, TRANSPARENT)
+    if not rows:
+        gdi32.SetTextColor(hdc, COL_SUB)
+        old = gdi32.SelectObject(hdc, FONT)
+        er = RECT(0, 0, cw, ch)
+        user32.DrawTextW(hdc, st.get('empty') or '暂无内容', -1, ctypes.byref(er),
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        gdi32.SelectObject(hdc, old)
+        user32.EndPaint(hwnd, ctypes.byref(ps))
+        return
+    scroll = st['scroll']
+    for it in items:
+        l, t, r, b = it['rect']
+        t -= scroll
+        b -= scroll
+        if b < 0 or t > ch:
+            continue
+        i = it['idx']
+        row = it['row']
+        selectable = row.get('selectable', True)
+        selected = bool(selectable and st.get('sel') is not None and row.get('key') == st.get('sel'))
+        if selected:
+            fill, border, bw = COL_ACCENT2, COL_ACCENT, 2
+        elif i == st['hover']:
+            fill, border, bw = COL_CARD2, rgb(206, 216, 238), 1
+        else:
+            fill, border, bw = COL_CARD, COL_LINE, 1
+        draw_pill(hdc, l, t, r, b, fill, border, 24)
+        accent = row.get('accent')
+        if accent:
+            br = gdi32.CreateSolidBrush(accent)
+            _fill_rect(hdc, l + 1, t + 10, l + 5, b - 10, br)
+            gdi32.DeleteObject(br)
+        if row.get('avatar'):
+            txt, col = row['avatar'][0], row['avatar'][1]
+            acx = CL_PAD + CL_AV // 2
+            acy = t + CL_PAD_Y + CL_AV // 2
+            br = gdi32.CreateSolidBrush(col)
+            ob = gdi32.SelectObject(hdc, br)
+            gdi32.Ellipse(hdc, acx - CL_AV // 2, acy - CL_AV // 2, acx + CL_AV // 2, acy + CL_AV // 2)
+            gdi32.SelectObject(hdc, ob)
+            gdi32.DeleteObject(br)
+            gdi32.SetTextColor(hdc, COL_CARD)
+            of = gdi32.SelectObject(hdc, FONT_BOLD)
+            ar = RECT(acx - CL_AV // 2, acy - CL_AV // 2, acx + CL_AV // 2, acy + CL_AV // 2)
+            user32.DrawTextW(hdc, str(txt)[:1], -1, ctypes.byref(ar),
+                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+            gdi32.SelectObject(hdc, of)
+        x = it['text_x']
+        tw = it['text_w']
+        ty = t + CL_PAD_Y
+        if it['th']:
+            gdi32.SetTextColor(hdc, COL_TXT)
+            of = gdi32.SelectObject(hdc, FONT_BOLD)
+            tr = RECT(x, ty, x + tw, ty + it['th'] + 2)
+            user32.DrawTextW(hdc, row.get('title', ''), -1, ctypes.byref(tr), DT_WORDBREAK | DT_NOPREFIX)
+            gdi32.SelectObject(hdc, of)
+            ty += it['th'] + 2
+        if it['bh']:
+            gdi32.SetTextColor(hdc, COL_TXT)
+            of = gdi32.SelectObject(hdc, FONT)
+            br2 = RECT(x, ty, x + tw, ty + it['bh'] + 2)
+            user32.DrawTextW(hdc, row.get('body', ''), -1, ctypes.byref(br2), DT_WORDBREAK | DT_NOPREFIX)
+            gdi32.SelectObject(hdc, of)
+            ty += it['bh'] + 2
+        if it['dh']:
+            gdi32.SetTextColor(hdc, COL_SUB)
+            of = gdi32.SelectObject(hdc, FONT_SMALL)
+            dr = RECT(x, ty + 2, x + tw, ty + 2 + it['dh'] + 2)
+            user32.DrawTextW(hdc, row.get('desc', ''), -1, ctypes.byref(dr), DT_WORDBREAK | DT_NOPREFIX)
+            gdi32.SelectObject(hdc, of)
+        if it['meta_rect']:
+            ml, mt, mr, mb = it['meta_rect']
+            gdi32.SetTextColor(hdc, COL_SUB)
+            of = gdi32.SelectObject(hdc, FONT_SMALL)
+            rr = RECT(ml - 60, mt - scroll, mr, mb - scroll)
+            user32.DrawTextW(hdc, row.get('meta', ''), -1, ctypes.byref(rr),
+                             DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX)
+            gdi32.SelectObject(hdc, of)
+        if it['badge_rect']:
+            bl, bt, brr, bb = it['badge_rect']
+            badge = row.get('badge')
+            if badge:
+                bt -= scroll
+                bb -= scroll
+                draw_pill(hdc, bl, bt, brr, bb, badge[2], badge[2], 16)
+                gdi32.SetTextColor(hdc, badge[1])
+                of = gdi32.SelectObject(hdc, FONT_SMALL)
+                rr = RECT(bl, bt, brr, bb)
+                user32.DrawTextW(hdc, badge[0], -1, ctypes.byref(rr),
+                                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+                gdi32.SelectObject(hdc, of)
+        for (al, at, arr, ab), key, style, text in it['act_rects']:
+            at -= scroll
+            ab -= scroll
+            hot = (st.get('hot') == (i, key))
+            fc, bc = act_pill_colors(style, hot)
+            draw_pill(hdc, al, at, arr, ab, fc, bc, 14)
+            gdi32.SetTextColor(hdc, act_pill_text(style, hot))
+            of = gdi32.SelectObject(hdc, FONT_BOLD if style == 'primary' else FONT)
+            rr = RECT(al, at, arr, ab)
+            user32.DrawTextW(hdc, text, -1, ctypes.byref(rr),
+                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+            gdi32.SelectObject(hdc, of)
+    user32.EndPaint(hwnd, ctypes.byref(ps))
+
+
+def cl_hit_action(st, x, y):
+    for it in st['layout']:
+        for rect, key, style, text in it['act_rects']:
+            l, t, r, b = rect
+            t -= st['scroll']
+            b -= st['scroll']
+            if l <= x < r and t <= y < b:
+                return it['idx'], key
+    return None
+
+
+def cl_row_at(st, x, y):
+    yy = y + st['scroll']
+    for it in st['layout']:
+        l, t, r, b = it['rect']
+        if l <= x < r and t <= yy < b:
+            return it['idx']
+    return -1
+
+
+def cl_scroll_to_bottom(hwnd):
+    st = cl_state(hwnd)
+    rc = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    cl_layout(hwnd, rc.right)
+    page = max(1, rc.bottom - rc.top)
+    st['scroll'] = max(0, st['content_h'] - page)
+    cl_sync_scroll(hwnd, rc.right)
+    user32.InvalidateRect(hwnd, None, False)
+
+
+@WNDPROC
+def clist_proc(hwnd, message, wparam, lparam):
+    st = cl_state(hwnd)
+    if message == WM_PAINT:
+        try:
+            cl_paint(hwnd)
+        except Exception as ex:
+            log_status('绘制列表出错：%s' % ex)
+            ps = PAINTSTRUCT()
+            hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+        return 0
+    if message == WM_ERASEBKGND:
+        rc = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
+        return 1
+    if message == WM_SIZE:
+        try:
+            rc = RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            cl_sync_scroll(hwnd, rc.right)
+        except Exception:
+            pass
+        user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_LBUTTONDOWN:
+        x, y = _lp_xy(lparam)
+        hit = cl_hit_action(st, x, y)
+        if hit:
+            st['pressed'] = hit
+            user32.SetCapture(hwnd)
+        return 0
+    if message == WM_LBUTTONUP:
+        x, y = _lp_xy(lparam)
+        pressed = st.get('pressed')
+        if pressed:
+            st['pressed'] = None
+            try:
+                user32.ReleaseCapture()
+            except Exception:
+                pass
+            hit = cl_hit_action(st, x, y)
+            if hit and hit == pressed:
+                row = st['rows'][hit[0]]
+                cb = st.get('on_action')
+                if cb:
+                    try:
+                        cb(row, hit[1])
+                    except Exception as ex:
+                        msgbox('操作出错：%s' % ex, TITLE, MB_OK | MB_ICONERROR)
+            return 0
+        idx = cl_row_at(st, x, y)
+        if 0 <= idx < len(st['rows']):
+            row = st['rows'][idx]
+            if row.get('selectable', True):
+                st['sel'] = row.get('key')
+                user32.InvalidateRect(hwnd, None, False)
+                cb = st.get('on_pick')
+                if cb:
+                    try:
+                        cb(row)
+                    except Exception as ex:
+                        msgbox('操作出错：%s' % ex, TITLE, MB_OK | MB_ICONERROR)
+        return 0
+    if message == WM_LBUTTONDBLCLK:
+        x, y = _lp_xy(lparam)
+        idx = cl_row_at(st, x, y)
+        if 0 <= idx < len(st['rows']):
+            cb = st.get('on_dbl')
+            if cb:
+                try:
+                    cb(st['rows'][idx])
+                except Exception as ex:
+                    msgbox('操作出错：%s' % ex, TITLE, MB_OK | MB_ICONERROR)
+        return 0
+    if message == WM_MOUSEMOVE:
+        x, y = _lp_xy(lparam)
+        hit = cl_hit_action(st, x, y)
+        hot = hit if hit else None
+        idx = -1 if hit else cl_row_at(st, x, y)
+        if hot != st.get('hot') or idx != st.get('hover'):
+            st['hot'] = hot
+            st['hover'] = idx
+            user32.InvalidateRect(hwnd, None, False)
+        if not st.get('tracking'):
+            tme = TRACKMOUSEEVENT()
+            tme.cbSize = ctypes.sizeof(TRACKMOUSEEVENT)
+            tme.dwFlags = 0x00000002
+            tme.hwndTrack = hwnd
+            user32.TrackMouseEvent(ctypes.byref(tme))
+            st['tracking'] = True
+        return 0
+    if message == WM_MOUSELEAVE:
+        st['tracking'] = False
+        if st.get('hot') or st.get('hover', -1) != -1:
+            st['hot'] = None
+            st['hover'] = -1
+            user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_MOUSEWHEEL:
+        delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value
+        rc = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        page, max_scroll = cl_sync_scroll(hwnd, rc.right)
+        st['scroll'] = max(0, min(max_scroll, st['scroll'] - int(delta / 120.0 * 90)))
+        cl_sync_scroll(hwnd, rc.right)
+        user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_VSCROLL:
+        code = wparam & 0xFFFF
+        rc = RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        page, max_scroll = cl_sync_scroll(hwnd, rc.right)
+        cur = st['scroll']
+        if code == SB_LINEUP:
+            new = cur - 48
+        elif code == SB_LINEDOWN:
+            new = cur + 48
+        elif code == SB_PAGEUP:
+            new = cur - page
+        elif code == SB_PAGEDOWN:
+            new = cur + page
+        elif code in (SB_THUMBTRACK, SB_THUMBPOSITION):
+            si = SCROLLINFO()
+            si.cbSize = ctypes.sizeof(SCROLLINFO)
+            si.fMask = SIF_TRACKPOS
+            user32.GetScrollInfo(hwnd, SB_VERT, ctypes.byref(si))
+            new = si.nTrackPos
+        elif code == SB_TOP:
+            new = 0
+        elif code == SB_BOTTOM:
+            new = max_scroll
+        else:
+            new = cur
+        st['scroll'] = max(0, min(max_scroll, new))
+        cl_sync_scroll(hwnd, rc.right)
+        user32.InvalidateRect(hwnd, None, False)
+        return 0
+    if message == WM_DESTROY:
+        CL.pop(hwnd, None)
+        return 0
+    return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+
+def cl_make(parent, cid, view):
+    wc = WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    wc.style = 0x000B
+    wc.hInstance = kernel32.GetModuleHandleW(None)
+    wc.lpfnWndProc = clist_proc
+    wc.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+    wc.hbrBackground = CARD_BRUSH
+    wc.lpszClassName = 'PhoneShareCardList'
+    user32.RegisterClassExW(ctypes.byref(wc))
+    h = user32.CreateWindowExW(0, 'PhoneShareCardList', '',
+                               WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP,
+                               0, 0, 400, 200, parent, cid, wc.hInstance, None)
+    cl_state(h)
+    return reg(view, h)
+
+
+def cl_set(hwnd, rows, on_action=None, on_pick=None, on_dbl=None, sel=None,
+           empty=None, keep_scroll=False):
+    st = cl_state(hwnd)
+    st['rows'] = list(rows or [])
+    st['on_action'] = on_action
+    st['on_pick'] = on_pick
+    st['on_dbl'] = on_dbl
+    if empty is not None:
+        st['empty'] = empty
+    st['sel'] = sel
+    st['hover'] = -1
+    st['hot'] = None
+    st['pressed'] = None
+    if not keep_scroll:
+        st['scroll'] = 0
+    rc = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    cl_sync_scroll(hwnd, rc.right)
+    user32.InvalidateRect(hwnd, None, False)
 
 
 # ---------- 控件注册与布局 ----------
@@ -3092,62 +3850,55 @@ def create_views(hwnd):
         h = btn(hwnd, text, cid, 'nav')
         STATE['nav'].append((cid, h, text))
 
-    # 文件视图
+    # 文件视图：顶部工具栏只放全局动作；选中项相关动作由 update_file_toolbar 按需显示
     for text, cid, style in [
             ('上传', CID_UPLOAD, 'primary'), ('新建文件夹', CID_MKDIR, 'default'),
-            ('下载', CID_DOWNLOAD, 'default'), ('用系统程序打开', CID_OPEN, 'default'),
-            ('重命名', CID_RENAME, 'default'), ('删除', CID_DELETE, 'danger'),
+            ('打开', CID_OPEN, 'default'), ('下载', CID_DOWNLOAD, 'default'),
+            ('打包下载', CID_ZIP, 'default'), ('重命名', CID_RENAME, 'default'),
+            ('删除', CID_DELETE, 'danger'), ('还原', CID_RESTORE, 'default'),
+            ('彻底删除', CID_PURGE, 'danger'), ('全选', CID_ALL, 'default'),
             ('搜索', CID_SEARCH, 'default'), ('回收站', CID_RECYCLE, 'default'),
-            ('上级', CID_UP, 'default'), ('全选', CID_ALL, 'default'),
-            ('打包下载', CID_ZIP, 'default'), ('还原', CID_RESTORE, 'default'),
-            ('彻底删除', CID_PURGE, 'danger'), ('刷新', CID_REFRESH, 'default')]:
+            ('刷新', CID_REFRESH, 'default')]:
         btn(hwnd, text, cid, 'files', style)
     btn(hwnd, '↑ 上一级', CID_UPBAR, 'files')
     edit(hwnd, '', CID_ADDR, 'files', ES_AUTOHSCROLL)
     STATE['grid'] = reg('files', make_grid(hwnd, CID_LIST))
 
-    # 分享视图
-    for text, cid, style in [('复制公网地址', CID_S_COPY, 'primary'),
-                             ('保存二维码', CID_S_QR, 'default'),
-                             ('刷新二维码', CID_S_QRREF, 'default'),
-                             ('设置访客口令', CID_S_GENPWD, 'default'),
-                             ('复制本机地址', CID_S_COPYPWD, 'default'),
-                             ('打开网页版', CID_S_WEB, 'default'),
-                             ('SMB 共享开关', CID_S_SMB, 'default'),
-                             ('刷新', CID_S_REFRESH, 'default')]:
-        btn(hwnd, text, cid, 'share', style)
-    edit(hwnd, '', CID_S_INFO, 'share', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
+    # 分享视图：每一行右侧带该行自己的操作；右侧为二维码面板
+    h = label(hwnd, '分享与访问', 'share', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    btn(hwnd, '刷新', CID_S_REFRESH, 'share')
+    cl_make(hwnd, CID_S_INFO, 'share')
     reg('share', make_ctrl('Static', '', SS_OWNERDRAW, 0, 0, 180, 180, hwnd, CID_S_QRIMG))
     label(hwnd, '扫码打开分享页', 'share', CID_S_QRLBL)
+    btn(hwnd, '保存图片', CID_S_QR, 'share')
+    btn(hwnd, '刷新二维码', CID_S_QRREF, 'share')
 
-    # 通知视图：系统通知与访客删除申请合并为一张列表（网页端同源数据）
-    for text, cid, style in [('允许删除', CID_N_APPROVE, 'primary'),
-                             ('拒绝删除', CID_N_REJECT, 'danger'),
-                             ('标记已看', CID_N_SEEN, 'default'),
-                             ('刷新', CID_N_REFRESH, 'default')]:
-        btn(hwnd, text, cid, 'notice', style)
-    label(hwnd, '通知与删除申请（待审批置顶，选中待审批项后点「允许删除」或「拒绝删除」）', 'notice')
-    STATE['notice_lv'] = reg('notice', make_lv(hwnd, CID_N_LIST, [
-        ('时间', 140), ('类型', 100), ('内容', 620), ('状态', 110)]))
+    # 通知视图：每条删除申请后面直接带「允许删除 / 拒绝删除」
+    h = label(hwnd, '通知与删除申请', 'notice', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    btn(hwnd, '标记已看', CID_N_SEEN, 'notice')
+    btn(hwnd, '刷新', CID_N_REFRESH, 'notice')
+    cl_make(hwnd, CID_N_LIST, 'notice')
 
-    # 群聊视图
-    for text, cid, style in [('发送消息', CID_C_SEND, 'primary'),
-                             ('发送图片/视频', CID_C_IMG, 'default'),
-                             ('刷新', CID_C_REFRESH, 'default'),
-                             ('新建群', CID_C_GRPADD, 'default'),
-                             ('重命名群', CID_C_GRPRENAME, 'default'),
-                             ('解散群', CID_C_GRPDEL, 'danger'),
-                             ('加群成员', CID_C_MEMADD, 'default'),
-                             ('清空消息', CID_C_CLEAR, 'danger')]:
-        btn(hwnd, text, cid, 'chat', style)
-    label(hwnd, '消息范围', 'chat')
-    for cid in (CID_C_SCOPE, CID_C_GROUPS):
-        lb = reg('chat', make_ctrl('ListBox', '', LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
-                                   0, 0, 180, 100, hwnd, cid))
-        if FONT:
-            user32.SendMessageW(lb, WM_SETFONT, FONT, 1)
-    edit(hwnd, '', CID_C_MSG, 'chat', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
+    # 群聊视图：左侧会话列表（每个会话独立配色），右侧消息流，输入框旁带发送按钮
+    h = label(hwnd, '会话', 'chat', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    btn(hwnd, '新建群', CID_C_GRPADD, 'chat')
+    btn(hwnd, '刷新', CID_C_REFRESH, 'chat')
+    cl_make(hwnd, CID_C_SCOPE, 'chat')
+    reg('chat', make_ctrl('Static', '', SS_OWNERDRAW, 0, 0, 300, 32, hwnd, CID_C_TITLE))
+    btn(hwnd, '重命名', CID_C_GRPRENAME, 'chat')
+    btn(hwnd, '加成员', CID_C_MEMADD, 'chat')
+    btn(hwnd, '解散', CID_C_GRPDEL, 'chat')
+    btn(hwnd, '清空全部', CID_C_CLEAR, 'chat')
+    cl_make(hwnd, CID_C_MSG, 'chat')
     edit(hwnd, '', CID_C_INPUT, 'chat', ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL)
+    btn(hwnd, '发送', CID_C_SEND, 'chat', 'primary')
+    btn(hwnd, '发图片/视频', CID_C_IMG, 'chat')
 
     # 设备视图
     for text, cid, style in [('允许设备', CID_D_APPROVE, 'primary'),
@@ -3173,21 +3924,16 @@ def create_views(hwnd):
         btn(hwnd, text, cid, 'about', style)
     edit(hwnd, '', CID_A_INFO, 'about', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
 
-    # 后台设置视图
-    for text, cid, style in [('修改管理员口令', CID_M_PW, 'primary'),
-                             ('修改访客口令', CID_M_GUEST, 'default'),
-                             ('安全策略', CID_M_BANCFG, 'default'),
-                             ('锁定私人空间', CID_M_LOCK, 'default'),
-                             ('解锁私人空间', CID_M_UNLOCK, 'default'),
-                             ('清理缓存', CID_M_CACHE, 'default'),
-                             ('一键检测修复', CID_M_DIAG, 'primary'),
-                             ('刷新', CID_M_REFRESH, 'default')]:
-        btn(hwnd, text, cid, 'admin', style)
-    edit(hwnd, '', CID_M_INFO, 'admin', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
+    # 后台设置视图：每项设置右侧直接带对应操作
+    h = label(hwnd, '后台设置', 'admin', 0)
+    if FONT_BOLD:
+        user32.SendMessageW(h, WM_SETFONT, FONT_BOLD, 1)
+    btn(hwnd, '刷新', CID_M_REFRESH, 'admin')
+    cl_make(hwnd, CID_M_INFO, 'admin')
 
     # 公共状态栏
     st = make_ctrl('Static', '准备就绪', SS_LEFT, 10, 600, 1200, 24, hwnd, CID_STATUS)
-    if FONT:
+    if FONT_SMALL:
         user32.SendMessageW(st, WM_SETFONT, FONT_SMALL, 1)
     STATE['status_hwnd'] = st
 
@@ -3195,6 +3941,15 @@ def create_views(hwnd):
 SB_W = 204            # 侧边栏宽（对齐网页 --navw）
 BTN_H = 36
 BTN_GAP = 6
+CONV_W = 280          # 群聊左侧会话列宽
+
+# 各视图内容卡片头部（右对齐）的操作按钮
+HEADER_BTNS = {
+    'share': [CID_S_REFRESH],
+    'notice': [CID_N_SEEN, CID_N_REFRESH],
+    'admin': [CID_M_REFRESH],
+    'chat': [CID_C_GRPRENAME, CID_C_MEMADD, CID_C_GRPDEL, CID_C_CLEAR],
+}
 
 
 def relayout(hwnd):
@@ -3210,15 +3965,19 @@ def relayout(hwnd):
         user32.MoveWindow(h, 10, ny, SB_W - 20, 40, True)
         ny += 44
     view = STATE['view']
-    # 工具栏：排列当前视图可见按钮，超宽自动换行
+    header_cids = HEADER_BTNS.get(view, [])
+    # 顶部工具栏：排列当前视图可见按钮，超宽自动换行（头部按钮与布局特例除外）
     bx, by = SB_W + 22, 22
     wrap_x = SB_W + 22
     row_right = cw - 12 - 16
-    rows = 1
+    rows = 0
     for h in STATE['reg'].get(view, []):
         if get_class(h) != 'Button' or not user32.IsWindowVisible(h):
             continue
-        if int(user32.GetDlgCtrlID(h)) == CID_UPBAR:
+        cid = int(user32.GetDlgCtrlID(h))
+        if cid == CID_UPBAR or cid in header_cids or view == 'chat':
+            continue
+        if view == 'share' and cid in (CID_S_QR, CID_S_QRREF):
             continue
         txt = get_text(h)
         bw = button_width(txt, 30, 78)
@@ -3228,80 +3987,130 @@ def relayout(hwnd):
             rows += 1
         user32.MoveWindow(h, bx, by, bw, BTN_H, True)
         bx += bw + BTN_GAP
-    toolbar_bottom = by + BTN_H + 14
-    content_top = toolbar_bottom + 10
-    content_bottom = ch - 40
-    left = SB_W + 24
-    inner = max(220, cw - left - 24)
-    top = content_top + 16
-    height = max(80, content_bottom - 16 - top)
-    STATE['cards'] = {
-        'sidebar': (0, 0, SB_W, ch),
-        'toolbar': (SB_W + 10, 12, cw - 12, toolbar_bottom),
-        'content': (SB_W + 10, content_top, cw - 12, content_bottom),
-    }
+        rows = max(rows, 1)
+    if rows:
+        toolbar_bottom = by + BTN_H + 14
+        STATE['cards'] = {'sidebar': (0, 0, SB_W, ch),
+                          'toolbar': (SB_W + 10, 12, cw - 12, toolbar_bottom),
+                          'content': (SB_W + 10, toolbar_bottom + 10, cw - 12, ch - 40)}
+    else:
+        STATE['cards'] = {'sidebar': (0, 0, SB_W, ch),
+                          'toolbar': (SB_W + 10, 12, cw - 12, 0),
+                          'content': (SB_W + 10, 12, cw - 12, ch - 40)}
+    cards = STATE['cards']
+    cbox = cards['content']
+    left = SB_W + 30
+    inner = max(220, cbox[2] - left - 20)
+    top = cbox[1] + 16
+    head_y = cbox[1] + 14
+    body_top = head_y + 38
+    body_bottom = cbox[3] - 16
+    # 内容卡片头部右侧按钮（从右往左排）
+    hx = cbox[2] - 20
+    for cid in reversed(header_cids):
+        h = user32.GetDlgItem(hwnd, cid)
+        if h and user32.IsWindowVisible(h):
+            w = button_width(get_text(h), 26, 70)
+            user32.MoveWindow(h, hx - w, head_y, w, 32, True)
+            hx -= w + 8
     for h in STATE['reg'].get(view, []):
         cls = get_class(h)
-        cid = user32.GetDlgCtrlID(h)
+        cid = int(user32.GetDlgCtrlID(h))
         if cls == 'Button':
-            if cid == CID_UPBAR:
+            if view == 'files' and cid == CID_UPBAR:
                 user32.MoveWindow(h, left, top, 92, 30, True)
+            elif view == 'share' and cid in (CID_S_QR, CID_S_QRREF):
+                qr_w = 214
+                qx = cbox[2] - 20 - qr_w
+                bw = (qr_w - 8) // 2
+                if cid == CID_S_QR:
+                    user32.MoveWindow(h, qx, body_top + qr_w + 32, bw, 34, True)
+                else:
+                    user32.MoveWindow(h, qx + bw + 8, body_top + qr_w + 32, bw, 34, True)
+            elif view == 'chat':
+                x2 = left + CONV_W + 16
+                w2 = max(220, cbox[2] - 20 - x2)
+                msg_bottom = body_bottom - 104
+                send_w = 132
+                if cid == CID_C_GRPADD:
+                    user32.MoveWindow(h, left + 58, head_y - 2, 92, 34, True)
+                elif cid == CID_C_REFRESH:
+                    user32.MoveWindow(h, left + CONV_W - 80, head_y - 2, 80, 34, True)
+                elif cid == CID_C_SEND:
+                    user32.MoveWindow(h, x2 + w2 - send_w, msg_bottom + 10, send_w, 40, True)
+                elif cid == CID_C_IMG:
+                    user32.MoveWindow(h, x2 + w2 - send_w, msg_bottom + 56, send_w, 40, True)
             continue
         if view == 'files':
             if cid == CID_ADDR:
                 user32.MoveWindow(h, left + 98, top, max(120, inner - 98), 30, True)
             elif cid == CID_LIST:
-                user32.MoveWindow(h, left, top + 40, inner, max(80, height - 40), True)
+                user32.MoveWindow(h, left, top + 40, inner, max(80, body_bottom - (top + 40)), True)
         elif view == 'share':
-            qr_w = 184
-            info_w = max(240, inner - qr_w - 18)
-            if cid == CID_S_INFO:
-                user32.MoveWindow(h, left, top, info_w, height, True)
+            qr_w = 214
+            qx = cbox[2] - 20 - qr_w
+            rows_h = max(80, body_bottom - body_top)
+            if cls == 'Static' and cid == 0:
+                user32.MoveWindow(h, left, head_y, max(80, hx - left - 10), 32, True)
+            elif cid == CID_S_INFO:
+                user32.MoveWindow(h, left, body_top, max(240, qx - left - 20), rows_h, True)
             elif cid == CID_S_QRIMG:
-                user32.MoveWindow(h, left + info_w + 18, top, qr_w, qr_w, True)
+                user32.MoveWindow(h, qx, body_top, qr_w, qr_w, True)
             elif cid == CID_S_QRLBL:
-                user32.MoveWindow(h, left + info_w + 18, top + qr_w + 6, qr_w + 30, 22, True)
+                user32.MoveWindow(h, qx, body_top + qr_w + 4, qr_w, 22, True)
+            elif cid in (CID_S_QR, CID_S_QRREF):
+                bw = (qr_w - 8) // 2
+                if cid == CID_S_QR:
+                    user32.MoveWindow(h, qx, body_top + qr_w + 32, bw, 34, True)
+                else:
+                    user32.MoveWindow(h, qx + bw + 8, body_top + qr_w + 32, bw, 34, True)
         elif view == 'notice':
-            if cls == 'Static':
-                user32.MoveWindow(h, left, top, inner, 24, True)
+            if cls == 'Static' and cid == 0:
+                user32.MoveWindow(h, left, head_y, max(80, hx - left - 10), 32, True)
             elif cid == CID_N_LIST:
-                user32.MoveWindow(h, left, top + 30, inner, max(80, height - 30), True)
+                user32.MoveWindow(h, left, body_top, inner, max(80, body_bottom - body_top), True)
+        elif view == 'admin':
+            if cls == 'Static' and cid == 0:
+                user32.MoveWindow(h, left, head_y, max(80, hx - left - 10), 32, True)
+            elif cid == CID_M_INFO:
+                user32.MoveWindow(h, left, body_top, inner, max(80, body_bottom - body_top), True)
         elif view == 'chat':
-            left_w, right_w = 188, 188
-            mid_w = max(200, inner - left_w - right_w - 20)
-            if cls == 'Static':
-                all_st = [x for x in STATE['reg']['chat'] if get_class(x) == 'Static']
-                pos = all_st.index(h) if h in all_st else 0
-                user32.MoveWindow(h, left + pos * (left_w + 10 + mid_w + 10), top,
-                                  left_w if pos == 0 else right_w, 24, True)
+            x2 = left + CONV_W + 16
+            w2 = max(220, cbox[2] - 20 - x2)
+            msg_bottom = body_bottom - 104
+            send_w = 132
+            if cls == 'Static' and cid == 0:
+                user32.MoveWindow(h, left, head_y - 2, 56, 34, True)
+            elif cid == CID_C_TITLE:
+                user32.MoveWindow(h, x2, head_y, max(120, hx - x2 - 8), 32, True)
             elif cid == CID_C_SCOPE:
-                user32.MoveWindow(h, left, top + 28, left_w, max(80, height - 116), True)
+                user32.MoveWindow(h, left, body_top, CONV_W, max(80, body_bottom - body_top), True)
             elif cid == CID_C_MSG:
-                user32.MoveWindow(h, left + left_w + 10, top + 28, mid_w,
-                                  max(80, height - 116), True)
-            elif cid == CID_C_GROUPS:
-                user32.MoveWindow(h, left + left_w + 10 + mid_w + 10, top + 28,
-                                  right_w, max(80, height - 116), True)
+                user32.MoveWindow(h, x2, body_top, w2, max(80, msg_bottom - body_top), True)
             elif cid == CID_C_INPUT:
-                user32.MoveWindow(h, left, top + 28 + max(80, height - 116) + 8,
-                                  inner, 72, True)
+                user32.MoveWindow(h, x2, msg_bottom + 10, max(120, w2 - send_w - 10), 86, True)
+            elif cid == CID_C_SEND:
+                user32.MoveWindow(h, x2 + w2 - send_w, msg_bottom + 10, send_w, 40, True)
+            elif cid == CID_C_IMG:
+                user32.MoveWindow(h, x2 + w2 - send_w, msg_bottom + 56, send_w, 40, True)
         elif view == 'devices':
             if cls == 'Static':
                 all_st = [x for x in STATE['reg']['devices'] if get_class(x) == 'Static']
                 pos = all_st.index(h) if h in all_st else 0
-                half = max(80, (height - 54) // 2)
-                user32.MoveWindow(h, left, top + pos * (half + 32), inner, 24, True)
+                half = max(80, (body_bottom - body_top - 60) // 2)
+                user32.MoveWindow(h, left, body_top + pos * (half + 32), inner, 24, True)
             elif cid == CID_D_LIST:
-                half = max(80, (height - 54) // 2)
-                user32.MoveWindow(h, left, top + 28, inner, half, True)
+                half = max(80, (body_bottom - body_top - 60) // 2)
+                user32.MoveWindow(h, left, body_top + 28, inner, half, True)
             elif cid == CID_D_BANS:
-                half = max(80, (height - 54) // 2)
-                user32.MoveWindow(h, left, top + 28 + half + 32, inner, half, True)
+                half = max(80, (body_bottom - body_top - 60) // 2)
+                user32.MoveWindow(h, left, body_top + 28 + half + 32, inner, max(60, half - 28), True)
         elif view in ('about', 'admin'):
             cid_edit = CID_A_INFO if view == 'about' else CID_M_INFO
-            if cid == cid_edit:
-                user32.MoveWindow(h, left, top, inner, height, True)
-    user32.MoveWindow(STATE['status_hwnd'], SB_W + 14, ch - 32, cw - SB_W - 28, 24, True)
+            if view == 'about' and cid == cid_edit:
+                user32.MoveWindow(h, left, top, inner, max(80, body_bottom - top), True)
+    if STATE.get('status_hwnd'):
+        user32.MoveWindow(STATE['status_hwnd'], SB_W + 14, ch - 32, cw - SB_W - 28, 24, True)
 
 
 def get_class(hwnd):
@@ -3377,6 +4186,8 @@ def main_proc(hwnd, message, wparam, lparam):
                 draw_button(dis)
             elif dis.CtlType == ODT_STATIC and int(dis.CtlID) == CID_S_QRIMG:
                 draw_qr(dis)
+            elif dis.CtlType == ODT_STATIC and int(dis.CtlID) == CID_C_TITLE:
+                draw_chat_title(dis)
         except Exception as ex:
             log_status('绘制按钮出错：%s' % ex)
         return 1
@@ -3399,7 +4210,7 @@ def main_proc(hwnd, message, wparam, lparam):
             return 0
         handlers = {
             CID_UPLOAD: do_upload, CID_MKDIR: do_mkdir,
-            CID_DOWNLOAD: lambda: do_download(False), CID_OPEN: lambda: do_download(True),
+            CID_DOWNLOAD: lambda: do_download(False), CID_OPEN: do_open_selected,
             CID_RENAME: do_rename, CID_DELETE: do_delete,
             CID_SEARCH: do_search, CID_RECYCLE: load_deleted,
             CID_UP: go_up, CID_UPBAR: go_up,
