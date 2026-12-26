@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v11.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v11.0.1 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -26,7 +26,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '11.0'
+VER = '11.0.1'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -948,9 +948,9 @@ def set_text(hwnd, text, cid=None):
 def get_text(hwnd, cid=None, maxlen=4096):
     buf = ctypes.create_unicode_buffer(maxlen)
     if cid is None:
-        user32.GetWindowTextW(hwnd, buf, maxlen)
+        user32.GetWindowTextW(hwnd, ctypes.cast(buf, wintypes.LPWSTR), maxlen)
     else:
-        user32.GetDlgItemTextW(hwnd, cid, buf, maxlen)
+        user32.GetDlgItemTextW(hwnd, cid, ctypes.cast(buf, wintypes.LPWSTR), maxlen)
     return buf.value
 
 
@@ -1205,18 +1205,29 @@ def update_who_button():
     user32.InvalidateRect(h, None, True)
 
 
+def perm_allows(kind):
+    """当前登录身份是否具备某项权限（view/download/upload/message）。"""
+    if STATE.get('who_role', 'owner') == 'owner':
+        return True
+    return kind in set(STATE.get('who_perms') or [])
+
+
 def apply_permissions():
-    owner = STATE.get('who_role', 'owner') == 'owner'
-    perms = set(STATE.get('who_perms') or [])
+    if not STATE.get('hwnd'):
+        return
     for cid, _h, _text in STATE.get('nav', []):
         if cid == CID_NAV_CHAT:
-            user32.ShowWindow(_h, SW_SHOW if owner or 'message' in perms else SW_HIDE)
-    for cid, allowed in ((CID_UPLOAD, owner or 'upload' in perms),
-                         (CID_DOWNLOAD, owner or 'download' in perms),
-                         (CID_ZIP, owner or 'download' in perms)):
+            user32.ShowWindow(_h, SW_SHOW if perm_allows('message') else SW_HIDE)
+    if STATE.get('view') == 'files':
+        update_file_toolbar()
+        return
+    # 「上传 / 下载 / 打包下载」属于文件页工具栏：在其它页面必须保持隐藏，
+    # 否则它们会残留在页面上并盖住当前页的按钮（账号页的「新建账号」曾被「上传」压住，
+    # 点「新建账号」实际触发的是上传，进而报 ctypes 类型错误）。
+    for cid in (CID_UPLOAD, CID_DOWNLOAD, CID_ZIP):
         h = user32.GetDlgItem(STATE['hwnd'], cid) if STATE.get('hwnd') else None
         if h:
-            user32.ShowWindow(h, SW_SHOW if allowed else SW_HIDE)
+            user32.ShowWindow(h, SW_HIDE)
 
 
 def login_dialog(owner, preset=None):
@@ -1656,7 +1667,7 @@ def pick_files(owner, filter_str=None):
     ofn = OPENFILENAMEW()
     ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
     ofn.hwndOwner = owner
-    ofn.lpstrFile = buf
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
     ofn.nMaxFile = 32768
     ofn.lpstrFilter = filter_str or '所有文件\0*.*\0'
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY
@@ -1673,7 +1684,7 @@ def pick_save_path(owner, default_name):
     ofn = OPENFILENAMEW()
     ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
     ofn.hwndOwner = owner
-    ofn.lpstrFile = buf
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
     ofn.nMaxFile = 1024
     ofn.lpstrDefExt = ''
     ofn.Flags = OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT
@@ -1681,15 +1692,17 @@ def pick_save_path(owner, default_name):
 
 
 def pick_dir(owner, title='选择保存位置'):
+    name_buf = ctypes.create_unicode_buffer(260)
     bi = BROWSEINFOW()
     bi.hwndOwner = owner
+    bi.pszDisplayName = ctypes.cast(name_buf, wintypes.LPWSTR)
     bi.lpszTitle = title
     bi.ulFlags = BIF_RETURNONLYFSDIRS
     pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
     if not pidl:
         return ''
     buf = ctypes.create_unicode_buffer(1024)
-    ok = shell32.SHGetPathFromIDListW(pidl, buf)
+    ok = shell32.SHGetPathFromIDListW(pidl, ctypes.cast(buf, wintypes.LPWSTR))
     ole32.CoTaskMemFree(pidl)
     return buf.value if ok else ''
 
@@ -2416,10 +2429,11 @@ def update_file_toolbar():
     rec = STATE['file_mode'] == 'recycle'
     n = len(selected_files()) if STATE.get('grid') else 0
     show_map = [
-        (CID_UPLOAD, not rec), (CID_MKDIR, not rec),
+        (CID_UPLOAD, (not rec) and perm_allows('upload')),
+        (CID_MKDIR, not rec),
         (CID_OPEN, (not rec) and n == 1),
-        (CID_DOWNLOAD, (not rec) and n >= 1),
-        (CID_ZIP, (not rec) and n >= 1),
+        (CID_DOWNLOAD, (not rec) and n >= 1 and perm_allows('download')),
+        (CID_ZIP, (not rec) and n >= 1 and perm_allows('download')),
         (CID_RENAME, (not rec) and n == 1),
         (CID_DELETE, (not rec) and n >= 1),
         (CID_RESTORE, rec and n >= 1), (CID_PURGE, rec and n >= 1),
@@ -2935,7 +2949,7 @@ def do_drop_files(hdrop):
     files, dirs = [], 0
     for i in range(count):
         buf = ctypes.create_unicode_buffer(1024)
-        shell32.DragQueryFileW(hdrop, i, buf, 1024)
+        shell32.DragQueryFileW(hdrop, i, ctypes.cast(buf, wintypes.LPWSTR), 1024)
         p = buf.value
         if os.path.isfile(p):
             files.append(p)
