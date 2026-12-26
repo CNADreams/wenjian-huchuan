@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v8.5 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v8.6 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
-v8.5 补齐：多选批量操作、拖拽上传、群聊发图片/视频、内置图片查看器连续浏览。
+v8.6：修复 64 位 NMHDR 布局导致双击/右键通知失效；分享页内嵌二维码与刷新；
+通知页合并系统通知与删除申请；重做输入对话框；优化群聊显示。
 手机端与网页端继续使用 serve.py 自带界面。
 """
 
@@ -21,7 +22,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '8.5'
+VER = '8.6'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -234,7 +235,8 @@ class LVITEMW(ctypes.Structure):
 
 
 class NMHDR(ctypes.Structure):
-    _fields_ = [('hwndFrom', HWND), ('idFrom', UINT), ('code', INT)]
+    # 64 位下 idFrom 是 UINT_PTR（8 字节）；误按 4 字节会导致 code 读成 0，双击/右键/自绘通知全部失效
+    _fields_ = [('hwndFrom', HWND), ('idFrom', ctypes.c_size_t), ('code', INT)]
 
 
 class DRAWITEMSTRUCT(ctypes.Structure):
@@ -334,6 +336,7 @@ WM_NOTIFY = 0x004E
 WM_USER = 0x0400
 WM_INPUT_DONE = WM_USER + 91
 EM_SETSEL = 0x00B1
+EM_SCROLLCARET = 0x00B7
 EM_REPLACESEL = 0x00C2
 EM_SETREADONLY = 0x00CF
 NM_DBLCLK = -3
@@ -373,6 +376,8 @@ COL_ROW_ALT = rgb(250, 251, 253)
 
 SP_NORMAL = 0
 SP_DRAWITEM = 0x002B
+SS_OWNERDRAW = 0x0000000D
+ODT_STATIC = 5
 SP_CTLCOLORSTATIC = 0x0138
 SP_RCLICK = -5           # NM_RCLICK = NM_FIRST - 5
 SP_CUSTOMDRAW = -12
@@ -418,6 +423,8 @@ FONT_BRAND = make_font(-19, 700)
 BG_BRUSH = gdi32.CreateSolidBrush(COL_BG)
 CARD_BRUSH = gdi32.CreateSolidBrush(COL_CARD)
 B_STYLE = {}
+B_STYLE[1102] = 'primary'
+B_STYLE[1103] = 'default'
 
 # ---------- 控件编号 ----------
 CID_NAV_FILES, CID_NAV_SHARE, CID_NAV_NOTICE, CID_NAV_CHAT, CID_NAV_DEV, CID_NAV_ABOUT, CID_NAV_ADMIN = range(20001, 20008)
@@ -427,6 +434,7 @@ CID_ADDR, CID_STATUS, CID_LIST = 1020, 1021, 1030
 CID_INPUT_EDIT, CID_INPUT_OK, CID_INPUT_CANCEL = 1101, 1102, 1103
 CID_S_COPY, CID_S_QR, CID_S_GENPWD, CID_S_COPYPWD, CID_S_WEB, CID_S_SMB, CID_S_REFRESH = 2101, 2102, 2103, 2104, 2105, 2106, 2107
 CID_S_INFO = 2110
+CID_S_QRREF, CID_S_QRIMG, CID_S_QRLBL = 2111, 2112, 2113
 CID_N_APPROVE, CID_N_REJECT, CID_N_SEEN, CID_N_REFRESH, CID_N_CLEAR = 2201, 2202, 2203, 2204, 2205
 CID_N_LIST, CID_N_DELREQ = 2210, 2211
 CID_C_SEND, CID_C_REFRESH, CID_C_GRPADD, CID_C_GRPRENAME, CID_C_GRPDEL = 2301, 2302, 2303, 2304, 2305
@@ -461,14 +469,14 @@ STATE = {
     'cur': '', 'entries': [], 'texts': [],
     'nav': [], 'reg': {}, 'active': None,
     'devid': '', 'chats': [], 'groups': [], 'devs': [], 'delreq': [], 'notes': [],
-    'scope': '', 'scope_names': [],
+    'scope': '', 'scope_names': [], 'notice_rows': [], 'qr_png': b'', 'qr_tmp': '', 'qr_for': '',
 }
 JAR = http.cookiejar.CookieJar()
 OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
     urllib.request.HTTPSHandler(context=None),
 )
-OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.5')]
+OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/8.6')]
 
 
 def load_saved_cookie():
@@ -665,7 +673,7 @@ def login_flow(owner):
         req = urllib.request.Request(
             STATE['base'] + '/login', data=body, method='POST',
             headers={'Content-Type': 'application/x-www-form-urlencoded',
-                     'User-Agent': 'PhoneShare-Native/8.5'})
+                     'User-Agent': 'PhoneShare-Native/8.6'})
         try:
             with op.open(req, timeout=15) as resp:
                 status = resp.status
@@ -706,29 +714,62 @@ def check_auth(owner):
 
 # ---------- 通用输入窗口 ----------
 def input_box(owner, title, prompt, default='', password=False):
+    """通用输入对话框：按提示文字行数计算窗口高度，按钮不再被底边裁切。"""
     result = {'value': None}
+    est_lines = 0
+    for seg in str(prompt).split('\n'):
+        width = sum(15 if ord(ch) > 127 else 8 for ch in seg)
+        est_lines += max(1, (width + 372) // 373)
+    prompt_h = max(24, est_lines * 22 + 6)
+    W = 460
+    CW = W - 16                       # 客户区宽度（去掉左右边框）
+    pad = 18
+    edit_y = 16 + prompt_h + 12
+    btn_y = edit_y + 30 + 18
+    client_h = btn_y + 36 + 16
+    hgt = client_h + 42               # 标题栏与下边框
     WC = WNDCLASSEXW()
     WC.cbSize = ctypes.sizeof(WNDCLASSEXW)
     WC.hInstance = kernel32.GetModuleHandleW(None)
     WC.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
-    WC.hbrBackground = user32.GetSysColorBrush(COLOR_WINDOW)
+    WC.hbrBackground = CARD_BRUSH
     WC.lpszClassName = 'PhoneShareInputDlg_' + uuid.uuid4().hex[:8]
 
     @WNDPROC
     def proc(hwnd, message, wparam, lparam):
         if message == WM_CREATE:
-            make_ctrl('Static', prompt, SS_LEFT, 16, 14, 380, 46, hwnd, 0)
+            pr = make_ctrl('Static', prompt, SS_LEFT, pad, 14, CW - pad * 2, prompt_h, hwnd, 0)
+            if FONT:
+                user32.SendMessageW(pr, WM_SETFONT, FONT, 1)
             style = ES_AUTOHSCROLL | (ES_PASSWORD if password else 0)
             ed = make_ctrl('Edit', default, WS_BORDER | WS_TABSTOP | style,
-                           16, 66, 380, 28, hwnd, CID_INPUT_EDIT)
-            make_ctrl('Button', '确定', BS_PUSHBUTTON | WS_TABSTOP,
-                      210, 104, 86, 30, hwnd, CID_INPUT_OK)
-            make_ctrl('Button', '取消', BS_PUSHBUTTON | WS_TABSTOP,
-                      306, 104, 86, 30, hwnd, CID_INPUT_CANCEL)
+                           pad, edit_y, CW - pad * 2, 30, hwnd, CID_INPUT_EDIT)
+            bw = 96
+            make_ctrl('Button', '确定', BS_OWNERDRAW | WS_TABSTOP,
+                      CW - pad - bw * 2 - 10, btn_y, bw, 36, hwnd, CID_INPUT_OK)
+            make_ctrl('Button', '取消', BS_OWNERDRAW | WS_TABSTOP,
+                      CW - pad - bw, btn_y, bw, 36, hwnd, CID_INPUT_CANCEL)
             if FONT:
                 user32.SendMessageW(ed, WM_SETFONT, FONT, 1)
             user32.SetFocus(ed)
             return 0
+        if message == SP_DRAWITEM:
+            try:
+                dis = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
+                if dis.CtlType == ODT_BUTTON:
+                    draw_button(dis)
+            except Exception:
+                pass
+            return 1
+        if message == SP_CTLCOLORSTATIC:
+            gdi32.SetTextColor(wparam, COL_TXT)
+            gdi32.SetBkColor(wparam, COL_CARD)
+            return CARD_BRUSH
+        if message == WM_ERASEBKGND:
+            rc = RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
+            return 1
         if message == WM_COMMAND:
             cid = wparam & 0xFFFF
             if cid == CID_INPUT_OK:
@@ -739,6 +780,10 @@ def input_box(owner, title, prompt, default='', password=False):
                 result['value'] = None
                 user32.DestroyWindow(hwnd)
                 return 0
+        if message == WM_KEYDOWN and wparam == VK_ESCAPE:
+            result['value'] = None
+            user32.DestroyWindow(hwnd)
+            return 0
         if message == WM_CLOSE:
             result['value'] = None
             user32.DestroyWindow(hwnd)
@@ -749,11 +794,10 @@ def input_box(owner, title, prompt, default='', password=False):
 
     WC.lpfnWndProc = proc
     user32.RegisterClassExW(ctypes.byref(WC))
-    w, hgt = 420, 156
-    x = (user32.GetSystemMetrics(0) - w) // 2
+    x = (user32.GetSystemMetrics(0) - W) // 2
     y = (user32.GetSystemMetrics(1) - hgt) // 2
     hwnd = user32.CreateWindowExW(0, WC.lpszClassName, title,
-                                  WS_OVERLAPPEDWINDOW, x, y, w, hgt, owner, None, WC.hInstance, None)
+                                  WS_OVERLAPPEDWINDOW, x, y, W, hgt, owner, None, WC.hInstance, None)
     if owner:
         user32.EnableWindow(owner, False)
     user32.ShowWindow(hwnd, SW_SHOW)
@@ -1553,10 +1597,105 @@ def load_share():
         '',
         '提示：发给家人请使用公网地址加访客口令；地址以「启动公网访问」输出为准。',
     ]
-    set_edit_text(CID_S_INFO, '\r\n'.join(lines))
     STATE['share_public'] = public
     STATE['share_lan'] = lan
+    target = public or (lan.rstrip('/') + '/')
+    lines.insert(6, '分享二维码：%s' % target)
+    set_edit_text(CID_S_INFO, '\r\n'.join(lines))
+    share_refresh_qr(quiet=True)
     log_status('分享信息已刷新')
+
+
+def share_qr_text():
+    return STATE.get('share_public') or (STATE.get('share_lan', STATE['base']).rstrip('/') + '/')
+
+
+def share_refresh_qr(quiet=False):
+    """重新生成并显示分享二维码（内容为公网地址，未开启时为局域网地址）。"""
+    target = share_qr_text()
+    ok, png, _ = api('GET', '/api/qr?quiet=1&text=%s&t=%d' % (q(target), int(time.time() * 1000)),
+                     binary=True)
+    if not ok or not png or png[:8] != b'\x89PNG\r\n\x1a\n':
+        STATE['qr_png'] = b''
+        STATE['qr_tmp'] = ''
+        ctrl = user32.GetDlgItem(STATE['hwnd'], CID_S_QRIMG)
+        if ctrl:
+            user32.InvalidateRect(ctrl, None, True)
+        if not quiet:
+            show_error('二维码生成失败', {'error': '请确认已安装 segno 组件'})
+        log_status('二维码生成失败（缺少 segno 组件）')
+        return False
+    tmpdir = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+    os.makedirs(tmpdir, exist_ok=True)
+    tmp = os.path.join(tmpdir, 'share_qr_%d.png' % os.getpid())
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(png)
+    except OSError as ex:
+        log_status('二维码缓存写入失败：%s' % ex)
+        return False
+    STATE['qr_png'] = png
+    STATE['qr_tmp'] = tmp
+    STATE['qr_for'] = target
+    ctrl = user32.GetDlgItem(STATE['hwnd'], CID_S_QRIMG)
+    if ctrl:
+        user32.InvalidateRect(ctrl, None, True)
+        user32.UpdateWindow(ctrl)
+    lbl = user32.GetDlgItem(STATE['hwnd'], CID_S_QRLBL)
+    if lbl:
+        user32.SetWindowTextW(lbl, '扫码打开分享页')
+    return True
+
+
+def share_refresh_qr_click():
+    """按钮「刷新二维码」：先重新读取公网地址，再重新生成，地址变化也能立即反映。"""
+    load_share()
+
+
+def draw_qr(dis):
+    hdc = dis.hDC
+    r = dis.rcItem
+    _fill_rect(hdc, r.left, r.top, r.right, r.bottom, CARD_BRUSH)
+    # 浅色描边
+    pen = gdi32.CreatePen(0, 1, COL_LINE)
+    old = gdi32.SelectObject(hdc, pen)
+    ob = gdi32.SelectObject(hdc, gdi32.GetStockObject(5))
+    gdi32.Rectangle(hdc, r.left, r.top, r.right, r.bottom)
+    gdi32.SelectObject(hdc, old)
+    gdi32.SelectObject(hdc, ob)
+    gdi32.DeleteObject(pen)
+    drawn = False
+    tmp = STATE.get('qr_tmp', '')
+    if STATE.get('qr_png') and tmp and os.path.isfile(tmp) and gdip_start():
+        pc = PVOID()
+        if gdiplus.GdipCreateBitmapFromFile(tmp, ctypes.byref(pc)) == 0 and pc:
+            w = UINT()
+            h = UINT()
+            gdiplus.GdipGetImageWidth(pc, ctypes.byref(w))
+            gdiplus.GdipGetImageHeight(pc, ctypes.byref(h))
+            g = PVOID()
+            if w.value > 0 and h.value > 0 and gdiplus.GdipCreateFromHDC(hdc, ctypes.byref(g)) == 0:
+                pad = 10
+                cw = max(1, r.right - r.left - pad * 2)
+                ch = max(1, r.bottom - r.top - pad * 2)
+                sc = min(cw / float(w.value), ch / float(h.value))
+                dw = max(1, int(w.value * sc))
+                dh = max(1, int(h.value * sc))
+                gdiplus.GdipGraphicsClear(g, 0xFFFFFFFF)
+                gdiplus.GdipSetInterpolationMode(g, 7)
+                gdiplus.GdipDrawImageRectI(g, pc, r.left + (r.right - r.left - dw) // 2,
+                                           r.top + (r.bottom - r.top - dh) // 2, dw, dh)
+                gdiplus.GdipDeleteGraphics(g)
+                drawn = True
+            gdiplus.GdipDisposeImage(pc)
+    if not drawn:
+        gdi32.SetBkMode(hdc, TRANSPARENT)
+        gdi32.SetTextColor(hdc, COL_SUB)
+        of = gdi32.SelectObject(hdc, FONT_SMALL)
+        box = RECT(r.left, r.top, r.right, r.bottom)
+        user32.DrawTextW(hdc, '点击「刷新二维码」生成', -1, ctypes.byref(box),
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        gdi32.SelectObject(hdc, of)
 
 
 def share_copy_addr():
@@ -1568,10 +1707,14 @@ def share_copy_addr():
 
 
 def share_save_qr():
-    target = STATE.get('share_public') or STATE.get('share_lan') or STATE['base']
-    ok, png, _ = api('GET', '/api/qr?text=' + q(target), binary=True)
-    if not ok:
-        show_error('生成二维码失败', {'error': '请检查 segno 依赖'})
+    target = share_qr_text()
+    png = STATE.get('qr_png') or b''
+    if not png or STATE.get('qr_for') != target:
+        ok, png, _ = api('GET', '/api/qr?text=' + q(target), binary=True)
+        if not ok or not png:
+            show_error('生成二维码失败', {'error': '请检查 segno 依赖'})
+            return
+    if not png:
         return
     path = pick_save_path(STATE['hwnd'], '手机互传-二维码.png')
     if not path:
@@ -1621,31 +1764,60 @@ def share_smb_toggle():
 
 
 # ---------- 通知视图 ----------
+LEVEL_TXT = {'info': '提示', 'ok': '成功', 'warn': '警告', 'err': '错误', 'bad': '错误', 'danger': '危险'}
+REQ_STATE = {'pending': '待审批', 'approved': '已允许', 'rejected': '已拒绝'}
+
+
+def build_notice_rows(notes, reqs):
+    """把系统通知与访客删除申请合并成同一时间线（待审批删除申请置顶）。"""
+    rows = []
+    for it in reqs:
+        t = int(it.get('time') or 0)
+        rows.append({
+            'kind': 'req', 'time': t, 'time_s': fmt_time(t), 'type': '删除申请',
+            'text': '%s（%s，设备 %s，IP %s）' % (it.get('name', ''), it.get('type', ''),
+                                            it.get('dev', ''), it.get('ip', '')),
+            'state': REQ_STATE.get(it.get('state', ''), it.get('state', '')),
+            'src': it,
+        })
+    for it in notes:
+        t = int(it.get('t') or it.get('time') or 0)
+        title = str(it.get('title', ''))
+        body = str(it.get('body', ''))
+        rows.append({
+            'kind': 'note', 'time': t, 'time_s': fmt_time(t), 'type': '系统通知',
+            'text': title + ('：' if title and body else '') + body,
+            'state': LEVEL_TXT.get(it.get('lv', ''), it.get('lv', '') or '提示'),
+            'src': it,
+        })
+    rows.sort(key=lambda r: (0 if r['state'] == '待审批' else 1, -(r['time'] or 0)))
+    return rows
+
+
 def load_notice():
     ok, lg, _ = api('GET', '/api/notify_log')
     ok2, dr, _ = api('GET', '/api/del_req_list')
     STATE['notes'] = list(lg.get('items', [])) if ok and lg.get('ok') else []
-    STATE['delreq'] = list(dr.get('pending', [])) + list(dr.get('recent', [])) if ok2 and dr.get('ok') else []
-    rows = [(fmt_time(x.get('t')), x.get('lv', ''), x.get('title', ''), x.get('body', ''))
-            for x in STATE['notes']]
-    n1 = fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_N_LIST), rows)
-    rows2 = [(x.get('name', ''), x.get('type', ''), x.get('dev', ''),
-              x.get('ip', ''), x.get('state', ''), fmt_time(x.get('time')))
-             for x in STATE['delreq']]
-    n2 = fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_N_DELREQ), rows2)
+    reqs = (list(dr.get('pending', [])) + list(dr.get('recent', []))) if ok2 and dr.get('ok') else []
+    STATE['delreq'] = reqs
+    STATE['notice_rows'] = build_notice_rows(STATE['notes'], reqs)
+    rows = [(r['time_s'], r['type'], r['text'], r['state']) for r in STATE['notice_rows']]
+    n = fill_lv(user32.GetDlgItem(STATE['hwnd'], CID_N_LIST), rows)
     try:
         post('/api/badge_seen')
     except Exception:
         pass
-    log_status('通知 %d 条 · 删除申请 %d 条' % (n1, n2))
+    pend = sum(1 for r in STATE['notice_rows'] if r['kind'] == 'req' and r['state'] == '待审批')
+    log_status('通知 %d 条 · 删除申请 %d 条（待审批 %d 条）' % (len(STATE['notes']), len(reqs), pend))
 
 
 def notice_delreq(action):
-    e = lv_selected(user32.GetDlgItem(STATE['hwnd'], CID_N_DELREQ), STATE['delreq'])
-    if not e or e.get('state') != 'pending':
-        msgbox('请先选中一条待审批的删除申请', TITLE, MB_OK | MB_ICONWARNING)
+    lv = user32.GetDlgItem(STATE['hwnd'], CID_N_LIST)
+    row = lv_selected(lv, STATE['notice_rows'])
+    if not row or row.get('kind') != 'req' or row.get('state') != '待审批':
+        msgbox('请先在列表中选中一条状态为「待审批」的删除申请', TITLE, MB_OK | MB_ICONWARNING)
         return
-    ok, obj, _ = post('/api/del_req_set', id=e.get('id', ''), action=action)
+    ok, obj, _ = post('/api/del_req_set', id=row['src'].get('id', ''), action=action)
     if not ok or not obj.get('ok'):
         show_error('审批失败', obj)
         return
@@ -1690,22 +1862,33 @@ def load_chat():
 
 def render_chat_msgs():
     scope = STATE.get('scope', '')
-    lines = []
+    blocks = []
     for m in STATE['chats']:
         ms = m.get('scope', '')
         if scope == 'me' and ms != 'me':
             continue
         if scope.startswith('g') and ms != scope:
             continue
-        if not scope and ms in ('me',) or (not scope and ms.startswith('g')):
+        if not scope and (ms == 'me' or ms.startswith('g')):
             continue
-        text = m.get('text', '')
+        text = str(m.get('text', '') or '').strip()
         att = m.get('file') or {}
+        att_line = ''
         if att.get('name'):
             tag = '图片' if att.get('kind') == 'image' else ('视频' if att.get('kind') == 'video' else '附件')
-            text += ('\r\n[' + tag + '] ' + str(att.get('name')))
-        lines.append('[%s] %s：%s' % (fmt_time(m.get('t')), m.get('name', '未知'), text))
-    set_edit_text(CID_C_MSG, '\r\n'.join(lines))
+            att_line = '[' + tag + '] ' + str(att.get('name'))
+        body = text + ('\r\n' if text and att_line else '') + att_line
+        if not body:
+            continue
+        blocks.append('[%s] %s：\r\n%s' % (fmt_time(m.get('t')), m.get('name', '未知'), body))
+    full = '\r\n\r\n'.join(blocks)
+    if not full:
+        full = '（当前消息范围暂无消息）'
+    set_edit_text(CID_C_MSG, full)
+    h = user32.GetDlgItem(STATE['hwnd'], CID_C_MSG)
+    if h:
+        user32.SendMessageW(h, EM_SETSEL, len(full), len(full))
+        user32.SendMessageW(h, EM_SCROLLCARET, 0, 0)
 
 
 def chat_scope_changed():
@@ -2380,6 +2563,7 @@ def create_views(hwnd):
     # 分享视图
     for text, cid, style in [('复制公网地址', CID_S_COPY, 'primary'),
                              ('保存二维码', CID_S_QR, 'default'),
+                             ('刷新二维码', CID_S_QRREF, 'default'),
                              ('设置访客口令', CID_S_GENPWD, 'default'),
                              ('复制本机地址', CID_S_COPYPWD, 'default'),
                              ('打开网页版', CID_S_WEB, 'default'),
@@ -2387,20 +2571,18 @@ def create_views(hwnd):
                              ('刷新', CID_S_REFRESH, 'default')]:
         btn(hwnd, text, cid, 'share', style)
     edit(hwnd, '', CID_S_INFO, 'share', ES_MULTILINE | ES_READONLY | WS_VSCROLL)
+    reg('share', make_ctrl('Static', '', SS_OWNERDRAW, 0, 0, 180, 180, hwnd, CID_S_QRIMG))
+    label(hwnd, '扫码打开分享页', 'share', CID_S_QRLBL)
 
-    # 通知视图
+    # 通知视图：系统通知与访客删除申请合并为一张列表（网页端同源数据）
     for text, cid, style in [('允许删除', CID_N_APPROVE, 'primary'),
                              ('拒绝删除', CID_N_REJECT, 'danger'),
                              ('标记已看', CID_N_SEEN, 'default'),
-                             ('刷新', CID_N_REFRESH, 'default'),
-                             ('清空通知', CID_N_CLEAR, 'default')]:
+                             ('刷新', CID_N_REFRESH, 'default')]:
         btn(hwnd, text, cid, 'notice', style)
-    label(hwnd, '系统通知', 'notice')
+    label(hwnd, '通知与删除申请（待审批置顶，选中待审批项后点「允许删除」或「拒绝删除」）', 'notice')
     STATE['notice_lv'] = reg('notice', make_lv(hwnd, CID_N_LIST, [
-        ('时间', 150), ('级别', 70), ('标题', 220), ('内容', 500)]))
-    label(hwnd, '访客删除申请', 'notice')
-    STATE['delreq_lv'] = reg('notice', make_lv(hwnd, CID_N_DELREQ, [
-        ('名称', 220), ('类型', 70), ('设备', 220), ('IP', 160), ('状态', 100), ('时间', 150)]))
+        ('时间', 140), ('类型', 100), ('内容', 620), ('状态', 110)]))
 
     # 群聊视图
     for text, cid, style in [('发送消息', CID_C_SEND, 'primary'),
@@ -2521,20 +2703,19 @@ def relayout(hwnd):
             elif cid == CID_LIST:
                 user32.MoveWindow(h, left, top + 40, inner, max(80, height - 40), True)
         elif view == 'share':
+            qr_w = 184
+            info_w = max(240, inner - qr_w - 18)
             if cid == CID_S_INFO:
-                user32.MoveWindow(h, left, top, inner, height, True)
+                user32.MoveWindow(h, left, top, info_w, height, True)
+            elif cid == CID_S_QRIMG:
+                user32.MoveWindow(h, left + info_w + 18, top, qr_w, qr_w, True)
+            elif cid == CID_S_QRLBL:
+                user32.MoveWindow(h, left + info_w + 18, top + qr_w + 6, qr_w + 30, 22, True)
         elif view == 'notice':
             if cls == 'Static':
-                all_st = [x for x in STATE['reg']['notice'] if get_class(x) == 'Static']
-                pos = all_st.index(h) if h in all_st else 0
-                half = max(80, (height - 54) // 2)
-                user32.MoveWindow(h, left, top + pos * (half + 32), inner, 24, True)
+                user32.MoveWindow(h, left, top, inner, 24, True)
             elif cid == CID_N_LIST:
-                half = max(80, (height - 54) // 2)
-                user32.MoveWindow(h, left, top + 28, inner, half, True)
-            elif cid == CID_N_DELREQ:
-                half = max(80, (height - 54) // 2)
-                user32.MoveWindow(h, left, top + 28 + half + 32, inner, half, True)
+                user32.MoveWindow(h, left, top + 30, inner, max(80, height - 30), True)
         elif view == 'chat':
             left_w, right_w = 188, 188
             mid_w = max(200, inner - left_w - right_w - 20)
@@ -2644,6 +2825,8 @@ def main_proc(hwnd, message, wparam, lparam):
             dis = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
             if dis.CtlType == ODT_BUTTON:
                 draw_button(dis)
+            elif dis.CtlType == ODT_STATIC and int(dis.CtlID) == CID_S_QRIMG:
+                draw_qr(dis)
         except Exception as ex:
             log_status('绘制按钮出错：%s' % ex)
         return 1
@@ -2674,13 +2857,13 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_REFRESH: lambda: load_deleted() if STATE['file_mode'] == 'recycle' else load_dir(STATE['cur']),
             CID_ALL: select_all_list,
             CID_S_COPY: share_copy_addr, CID_S_QR: share_save_qr,
+            CID_S_QRREF: share_refresh_qr_click,
             CID_S_GENPWD: share_generate_pwd, CID_S_COPYPWD: share_copy_pwd,
             CID_S_WEB: lambda: os.startfile(STATE['base'] + '/'),
             CID_S_SMB: share_smb_toggle, CID_S_REFRESH: load_share,
             CID_N_APPROVE: lambda: notice_delreq('approve'),
             CID_N_REJECT: lambda: notice_delreq('reject'),
             CID_N_SEEN: load_notice, CID_N_REFRESH: load_notice,
-            CID_N_CLEAR: lambda: log_status('通知记录由服务端自动保留，无需手动清空'),
             CID_C_SEND: chat_send, CID_C_REFRESH: load_chat,
             CID_C_GRPADD: lambda: chat_group_action('add'),
             CID_C_GRPRENAME: lambda: chat_group_action('rename'),
@@ -2729,23 +2912,6 @@ def main_proc(hwnd, message, wparam, lparam):
         try:
             hdr = ctypes.cast(lparam, ctypes.POINTER(NMHDR)).contents
         except Exception:
-            return 0
-        if hdr.code == SP_CUSTOMDRAW and hdr.idFrom in (
-                CID_LIST, CID_N_LIST, CID_N_DELREQ, CID_D_LIST, CID_D_BANS):
-            try:
-                cd = ctypes.cast(lparam, ctypes.POINTER(NMCUSTOMDRAW)).contents
-                if cd.dwDrawStage == SP_PREPAINT:
-                    return SP_NOTIFYITEMDRAW
-                if cd.dwDrawStage == SP_ITEMDRAW:
-                    if cd.uItemState & SP_SELECTED:
-                        gdi32.SetTextColor(cd.hdc, COL_ACCENT)
-                        gdi32.SetBkColor(cd.hdc, COL_ACCENT2)
-                    else:
-                        gdi32.SetTextColor(cd.hdc, COL_TXT)
-                        gdi32.SetBkColor(cd.hdc, COL_ROW_ALT if int(cd.dwItemSpec) % 2 else COL_CARD)
-                    return SP_NEWFONT
-            except Exception:
-                pass
             return 0
         if hdr.idFrom == CID_LIST and hdr.code == SP_RCLICK:
             try:
