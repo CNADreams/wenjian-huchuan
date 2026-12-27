@@ -37,7 +37,7 @@ tests/
 
 运行自动化测试：`python -m unittest discover -s tests -v`。
 
-## v11.2.0 改进（待打包发布）
+## 桌面版 v11.2.0 改进
 
 - 口令哈希升级为 PBKDF2-HMAC-SHA256，兼容旧哈希并在首次登录成功后自动升级。
 - 服务端可选 HTTPS（`PS_TLS=1` 或 `--https`），自动生成自签证书，默认 HTTP 行为不变。
