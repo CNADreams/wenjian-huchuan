@@ -353,17 +353,20 @@ def account_secret(acc):
 
 
 def accounts_find_by_name(name):
+    """按账号名查找；已过期账号视为不存在，无法再登录。"""
     for a in accounts_load():
-        if a.get('name') == name:
+        if a.get('name') == name and not account_expired(a):
             return a
     return None
 
 
 def accounts_find_by_secret(secret):
+    """按签名凭证查找账号；停用或已过期的账号旧凭证立即失效。"""
     if not secret or not secret.startswith('acc:'):
         return None
     for a in accounts_load():
-        if a.get('enabled', True) and hmac.compare_digest(account_secret(a), secret):
+        if a.get('enabled', True) and not account_expired(a) \
+                and hmac.compare_digest(account_secret(a), secret):
             return a
     return None
 
@@ -391,6 +394,54 @@ def normalize_perms(value=None):
 
 def account_perms(acc):
     return normalize_perms(acc.get('perms'))
+
+
+# ---------- 账号有效期（临时账号） ----------
+# expires 存到期时间戳，0 表示永不过期；旧账号没有该字段时按永不过期处理。
+ACCOUNT_TTL_PRESETS = (3, 7, 30, 365)
+ACCOUNT_TTL_MAX = 3650
+
+
+def account_expires(acc):
+    """账号到期时间戳；0 表示永不过期。"""
+    try:
+        return int(acc.get('expires') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def account_expired(acc, now=None):
+    """账号是否已过期。"""
+    exp = account_expires(acc)
+    if not exp:
+        return False
+    return exp <= int(now if now is not None else time.time())
+
+
+def account_days_left(acc, now=None):
+    """距离到期的剩余天数（向上取整）；永不过期返回 0，已过期返回 0。"""
+    exp = account_expires(acc)
+    if not exp:
+        return 0
+    now = int(now if now is not None else time.time())
+    if exp <= now:
+        return 0
+    return (exp - now + 86399) // 86400
+
+
+def normalize_ttl_days(value):
+    """把有效期天数规范化：0=永不过期，1-3650 天；非法值返回 None。"""
+    if value is None or value == '':
+        return None
+    try:
+        days = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if days == 0:
+        return 0
+    if 1 <= days <= ACCOUNT_TTL_MAX:
+        return days
+    return None
 
 
 def _record_load(path):
@@ -5613,8 +5664,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             # 字符串用于口令类参数；ids 数组用于消息勾选批量删除。
                             # 旧版只保留 str，导致前端传来的 ids 数组被丢弃，
                             # 删除消息时接口收到空 ids 并误报「编号格式不对」。
+                            # 整数用于天数、开关等数值参数（如 days、enabled），
+                            # 否则有效期与启用状态会被静默丢弃。
                             data = {k: v for k, v in obj.items()
-                                    if isinstance(v, str) or (k in ('ids', 'perms') and isinstance(v, list))}
+                                    if isinstance(v, str)
+                                    or (k in ('ids', 'perms') and isinstance(v, list))
+                                    or (k == 'days' and isinstance(v, int) and not isinstance(v, bool))
+                                    or (k == 'enabled' and isinstance(v, (int, bool)))}
                 except (UnicodeDecodeError, ValueError, OSError):
                     data = {}
             self._jbody = data
@@ -5742,8 +5798,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if u.path == '/api/setup_status':
             return self.api_setup_status()
         if u.path == '/api/account_names':
-            # 登录页的「登录人选择」用：只回账号名，不含密码/备注等任何敏感信息
-            names = [a.get('name', '') for a in accounts_load() if a.get('enabled', True)]
+            # 登录页的「登录人选择」用：只回账号名，不含密码/备注等任何敏感信息。
+            # 已过期账号不再出现在名单里，避免对方选了却登不进去。
+            names = [a.get('name', '') for a in accounts_load()
+                     if a.get('enabled', True) and not account_expired(a)]
             return self.send_json({'ok': True, 'names': names})
         is_page = u.path in ('/', '/index.html')
         if not self.gate(is_page=is_page):
@@ -5862,11 +5920,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if getattr(self, 'role', 'owner') == 'guest':
             return self.send_json({'ok': False, 'error': '只有管理员可以管理账号'}, 403)
         items = []
+        now = int(time.time())
         for a in accounts_load():
             items.append({'id': a.get('id', ''), 'name': a.get('name', ''),
                           'note': a.get('note', ''), 'created': int(a.get('created') or 0),
                           'last': int(a.get('last') or 0),
                           'enabled': bool(a.get('enabled', True)),
+                          'expires': account_expires(a),
+                          'days_left': account_days_left(a, now),
+                          'expired': account_expired(a, now),
                           'perms': account_perms(a)})
         return self.send_json({'ok': True, 'items': items, 'perm_labels': PERM_LABELS})
 
@@ -5889,13 +5951,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_json({'ok': False, 'error': '账号数量已达上限 50 个'}, 400)
         salt = os.urandom(8).hex()
         perms = normalize_perms(qs.get('perms'))
+        days = normalize_ttl_days(qs.get('days'))
+        if days is None:
+            return self.send_json({'ok': False, 'error': '有效期不合法，可选 3/7/30/365 天或永不过期'}, 400)
+        expires = 0 if days == 0 else int(time.time()) + days * 86400
         accounts.append({'id': os.urandom(6).hex(), 'name': name, 'salt': salt,
                          'hash': account_hash(salt, pw), 'note': note, 'perms': perms,
-                         'created': int(time.time()), 'enabled': True, 'last': 0})
+                         'created': int(time.time()), 'enabled': True, 'last': 0,
+                         'expires': expires})
         accounts_save(accounts)
-        log('  -> 新建访问账号：%s（权限：%s）' % (name, '、'.join(PERM_LABELS[x] for x in perms) or '无'))
-        self.audit('新建账号', '%s；权限：%s' % (name, '、'.join(PERM_LABELS[x] for x in perms) or '无'))
-        return self.send_json({'ok': True, 'id': accounts[-1]['id']})
+        ttl_text = '永不过期' if days == 0 else ('%d 天' % days)
+        log('  -> 新建访问账号：%s（权限：%s；有效期：%s）'
+            % (name, '、'.join(PERM_LABELS[x] for x in perms) or '无', ttl_text))
+        self.audit('新建账号', '%s；权限：%s；有效期：%s'
+                   % (name, '、'.join(PERM_LABELS[x] for x in perms) or '无', ttl_text))
+        return self.send_json({'ok': True, 'id': accounts[-1]['id'], 'expires': expires})
 
     def api_account_set(self):
         if getattr(self, 'role', 'owner') == 'guest':
@@ -5920,6 +5990,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             hit['enabled'] = v not in ('0', 'false', 'no', 'off')
         if 'perms' in qs:
             hit['perms'] = normalize_perms(qs.get('perms'))
+        if 'days' in qs:
+            days = normalize_ttl_days(qs.get('days'))
+            if days is None:
+                return self.send_json({'ok': False, 'error': '有效期不合法，可选 3/7/30/365 天或永不过期'}, 400)
+            hit['expires'] = 0 if days == 0 else int(time.time()) + days * 86400
         accounts_save(accounts)
         changes = []
         if qs.get('pass'):
@@ -5930,6 +6005,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             changes.append('启用' if hit.get('enabled', True) else '停用')
         if 'perms' in qs:
             changes.append('权限：' + ('、'.join(PERM_LABELS[x] for x in account_perms(hit)) or '无'))
+        if 'days' in qs:
+            left = account_days_left(hit)
+            changes.append('有效期：' + ('永不过期' if not account_expires(hit)
+                                         else ('剩余 %d 天' % left if left else '已过期')))
         log('  -> 修改访问账号：%s（%s）' % (hit.get('name', ''), '，'.join(changes)))
         self.audit('修改账号', '%s；%s' % (hit.get('name', ''), '，'.join(changes)))
         return self.send_json({'ok': True})

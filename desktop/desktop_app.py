@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v11.0.1 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v11.1.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -17,6 +17,7 @@ import http.cookiejar
 import json
 import math
 import os
+import random
 import sys
 import threading
 import time
@@ -26,7 +27,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '11.0.1'
+VER = '11.1.0'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -614,6 +615,8 @@ WS_CHILD = 0x40000000
 WS_TABSTOP = 0x00010000
 WS_BORDER = 0x00800000
 WS_VSCROLL = 0x00200000
+WS_GROUP = 0x00020000
+BS_RADIOBUTTON = 0x00000004
 BS_PUSHBUTTON = 0x00000000
 ES_AUTOHSCROLL = 0x00000080
 ES_PASSWORD = 0x00000020
@@ -822,6 +825,7 @@ CID_D_APPROVE, CID_D_DENY, CID_D_NOTE, CID_D_PIN, CID_D_STRICT = 2401, 2402, 240
 CID_D_UNBAN, CID_D_BAN, CID_D_REFRESH = 2406, 2407, 2408
 CID_D_LIST, CID_D_BANS = 2410, 2411
 CID_D_NEW, CID_D_ACC, CID_D_LOGIN, CID_D_AUDIT = 2409, 2420, 2421, 2422
+CID_D_TEMP = 2423
 CID_A_CHECK, CID_A_HOME, CID_A_USAGE = 2501, 2502, 2503
 CID_A_INFO = 2510
 CID_M_PW, CID_M_GUEST, CID_M_BANCFG, CID_M_LOCK, CID_M_UNLOCK = 2601, 2602, 2603, 2604, 2605
@@ -3593,6 +3597,180 @@ def perms_text(perms):
     return '、'.join(PERM_TEXT.get(x, x) for x in (perms or [])) or '无权限'
 
 
+# 临时账号有效期选项：天数，0 表示永不过期
+TTL_OPTIONS = [(3, '3 天'), (7, '7 天'), (30, '30 天'), (365, '1 年'), (0, '永不过期')]
+# 账号口令本地留档：服务端只存哈希，这里记住刚生成的明文，便于「一键复制」发给对方
+CREDS_FILE = os.path.join(CFG_DIR, '账号口令.json')
+
+
+def creds_load():
+    try:
+        with open(CREDS_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def creds_save(data):
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        tmp = CREDS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CREDS_FILE)
+    except OSError:
+        pass
+
+
+def creds_remember(acc_id, name, pw):
+    """记住刚创建的账号口令，供一键复制使用。"""
+    if not acc_id:
+        return
+    data = creds_load()
+    data[acc_id] = {'name': name, 'pass': pw, 'at': int(time.time())}
+    creds_save(data)
+
+
+def creds_forget(acc_id):
+    data = creds_load()
+    if acc_id in data:
+        del data[acc_id]
+        creds_save(data)
+
+
+def ttl_text(days):
+    for d, label in TTL_OPTIONS:
+        if d == days:
+            return label
+    return '%d 天' % days
+
+
+def account_days_left(acc):
+    """距离到期的剩余天数；永不过期返回 0。"""
+    exp = int(acc.get('expires') or 0)
+    if not exp:
+        return 0
+    left = exp - int(time.time())
+    return max(0, (left + 86399) // 86400)
+
+
+def ttl_desc(a):
+    """账号有效期的一句话描述；永不过期返回固定文案。"""
+    exp = int(a.get('expires') or 0)
+    if not exp:
+        return '永不过期'
+    if a.get('expired'):
+        return '已过期（%s）' % date_short(exp)
+    left = int(a.get('days_left') or 0)
+    return '剩余 %d 天（%s 到期）' % (left, date_short(exp))
+
+
+def ttl_menu(aid):
+    """在账号行内弹出有效期下拉菜单：3天 / 7天 / 30天 / 1年 / 永不过期。"""
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_accounts()
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        return
+    cur_exp = int(acc.get('expires') or 0)
+    cur_left = account_days_left(acc)
+    items = []
+    for days, label in TTL_OPTIONS:
+        if days == 0:
+            on = not cur_exp
+        else:
+            on = bool(cur_exp) and abs(cur_left - days) <= 1
+        items.append((('✓ ' + label) if on else ('   ' + label),
+                      lambda d=days: apply_ttl(aid, d), 'normal'))
+    open_popup_menu(STATE['hwnd'], items)
+
+
+def perms_menu(aid):
+    """在账号行内弹出权限菜单：勾选/取消浏览、下载、上传、群聊。"""
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_accounts()
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        return
+    cur = set(acc.get('perms') or [])
+    items = []
+    for key in ('view', 'download', 'upload', 'message'):
+        on = key in cur
+        items.append((('✓ ' + PERM_TEXT.get(key, key)) if on else ('   ' + PERM_TEXT.get(key, key)),
+                      lambda k=key: toggle_perm(aid, k), 'normal'))
+    open_popup_menu(STATE['hwnd'], items)
+
+
+def toggle_perm(aid, key):
+    """勾选/取消某项权限并立即保存。"""
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_accounts()
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        return
+    cur = set(acc.get('perms') or [])
+    if key in cur:
+        cur.discard(key)
+    else:
+        cur.add(key)
+    ordered = [k for k in ('view', 'download', 'upload', 'message') if k in cur]
+    ok, obj, _ = post('/api/account_set', id=aid, perms=ordered)
+    if not ok or not obj.get('ok'):
+        show_error('修改权限失败', obj)
+        return
+    log_status('账号「%s」权限已更新：%s' % (acc.get('name', ''), perms_text(ordered)))
+    load_accounts()
+
+
+def apply_ttl(aid, days):
+    """直接设置账号有效期（天；0 = 永不过期）。"""
+    ok, obj, _ = post('/api/account_set', id=aid, days=days)
+    if not ok or not obj.get('ok'):
+        show_error('修改有效期失败', obj)
+        return
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    log_status('账号「%s」有效期已设为 %s' % ((acc or {}).get('name', ''), ttl_text(days)))
+    load_accounts()
+
+
+
+
+def random_password(n=10):
+    """生成临时账号密码：大小写字母加数字，避免易混字符。"""
+    pool = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    return ''.join(random.choice(pool) for _ in range(n))
+
+
+def copy_account_info(aid, name=None):
+    """一键复制账号信息：网址 + 账号名 + 密码 + 有效期。"""
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_accounts()
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        msgbox('账号不存在', TITLE, MB_OK | MB_ICONWARNING)
+        return
+    name = acc.get('name', name or '')
+    url = STATE.get('share_public') or STATE.get('share_lan') or STATE['base']
+    rec = creds_load().get(aid) or {}
+    lines = ['网址：%s' % url, '账号：%s' % name]
+    if rec.get('pass'):
+        lines.append('密码：%s' % rec.get('pass'))
+    else:
+        lines.append('密码：（本机未留档，如对方已忘请在账号行重设后再复制）')
+    lines.append('有效期：%s' % ttl_desc(acc))
+    lines.append('权限：%s' % perms_text(acc.get('perms')))
+    text = '手机互传\n' + '\n'.join(lines)
+    if copy_to_clipboard(text):
+        log_status('已复制账号信息：%s（%s）' % (name, ttl_desc(acc)))
+    else:
+        msgbox('复制失败，请手动记录：\r\n\r\n%s' % text, TITLE, MB_OK | MB_ICONWARNING)
+
+
 def choose_perms_dialog(owner, current=None):
     """账号权限复选框；返回权限列表，取消返回 None。"""
     current = set(current or [])
@@ -3699,18 +3877,30 @@ def load_accounts():
     rows = []
     for a in accounts:
         aid = a.get('id', '')
+        expired = bool(a.get('expired'))
+        enabled = bool(a.get('enabled', True))
+        if expired:
+            badge = ('已过期', COL_DANGER, COL_DANGER2)
+            meta = '已过期'
+        elif not enabled:
+            badge = ('停用', COL_SUB, COL_BG)
+            meta = '已停用'
+        else:
+            badge = ('启用', COL_OK, COL_OK2)
+            meta = '已启用'
         rows.append({
             'key': 'acc:' + aid, 'title': a.get('name', ''),
             'body': ('备注：' + a.get('note', '')) if a.get('note') else '未填备注',
-            'desc': '权限：%s · 创建 %s · 最近登录 %s' % (
-                perms_text(a.get('perms')), date_short(a.get('created')) or '-',
+            'desc': '权限：%s · 有效期：%s · 创建 %s · 最近登录 %s' % (
+                perms_text(a.get('perms')), ttl_desc(a), date_short(a.get('created')) or '-',
                 fmt_time(a.get('last')) if a.get('last') else '从未登录'),
-            'meta': '已启用' if a.get('enabled', True) else '已停用',
-            'badge': ('启用', COL_OK, COL_OK2) if a.get('enabled', True) else ('停用', COL_DANGER, COL_DANGER2),
+            'meta': meta,
+            'badge': badge,
             'avatar': {'text': (a.get('name', '') or '?')[:1], 'color': chat_color(a.get('name', ''))},
-            'actions': [('改密码', 'default', 'pw:' + aid), ('权限', 'primary', 'perms:' + aid),
+            'actions': [('复制', 'primary', 'copy:' + aid), ('改密码', 'default', 'pw:' + aid),
+                        ('权限', 'default', 'perms:' + aid), ('有效期', 'default', 'ttl:' + aid),
                         ('备注', 'default', 'note:' + aid), ('登录设备', 'default', 'logins:' + aid),
-                        ('停用' if a.get('enabled', True) else '启用', 'default', 'toggle:' + aid),
+                        ('停用' if enabled else '启用', 'default', 'toggle:' + aid),
                         ('删除', 'danger', 'del:' + aid)],
         })
     cl_set(user32.GetDlgItem(STATE['hwnd'], CID_D_ACC), rows,
@@ -3750,21 +3940,14 @@ def account_row_action(row, key):
         STATE['account_filter'] = aid
         load_accounts()
         return
-    if action == 'pw':
+    if action == 'copy':
+        copy_account_info(aid)
+    elif action == 'pw':
         admin_account_set_pw(aid)
+    elif action == 'ttl':
+        ttl_menu(aid)
     elif action == 'perms':
-        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
-        if not acc:
-            return
-        perms = choose_perms_dialog(STATE['hwnd'], acc.get('perms'))
-        if perms is None:
-            return
-        ok, obj, _ = post('/api/account_set', id=aid, perms=perms)
-        if not ok or not obj.get('ok'):
-            show_error('修改权限失败', obj)
-            return
-        log_status('账号「%s」权限已更新：%s' % (acc.get('name', ''), perms_text(perms)))
-        load_accounts()
+        perms_menu(aid)
     elif action == 'note':
         acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
         if not acc:
@@ -4078,17 +4261,59 @@ def admin_account_add():
     perms = choose_perms_dialog(STATE['hwnd'])
     if perms is None:
         return
+    # 新建默认永不过期；创建后可在账号行的「有效期」里随时改成 3/7/30 天或 1 年。
     ok, obj, _ = post('/api/account_add', **{'name': name.strip(), 'pass': pw.strip(),
-                                            'note': note.strip(), 'perms': perms})
+                                            'note': note.strip(), 'perms': perms, 'days': 0})
     if not ok or not obj.get('ok'):
         show_error('新建访问账号失败', obj)
         return
+    creds_remember(obj.get('id', ''), name.strip(), pw.strip())
     url = STATE.get('share_public') or STATE.get('share_lan') or STATE['base']
     msgbox('访问账号已创建：%s\r\n\r\n把网址 %s、账号名和账号密码一起发给对方；'
            '对方打开后填写账号名和密码即可进入。\r\n\r\n'
-           '当前权限：%s。可随时在「账号」页修改密码、备注、权限或停用账号。'
+           '当前权限：%s；有效期：永不过期（可在账号行的「有效期」里改为 3/7/30 天或 1 年）。'
            % (name.strip(), url, perms_text(perms)), TITLE, MB_OK | MB_ICONINFORMATION)
     switch_view('devices')
+
+
+def admin_account_temp():
+    """一键创建临时账号：自动生成账号名与密码，默认 7 天、浏览+上传权限。
+
+    不弹任何对话框——点一下就创建好，信息自动复制到剪贴板。
+    有效期和权限可在账号行内随时调整。
+    """
+    days = 7
+    perms = ['view', 'upload']
+    name = gen_temp_name()
+    if not name:
+        return
+    pw = random_password(10)
+    ok, obj, _ = post('/api/account_add', **{'name': name, 'pass': pw,
+                                            'note': '临时账号', 'perms': perms, 'days': days})
+    if not ok or not obj.get('ok'):
+        show_error('创建临时账号失败', obj)
+        return
+    creds_remember(obj.get('id', ''), name, pw)
+    url = STATE.get('share_public') or STATE.get('share_lan') or STATE['base']
+    text = ('网址：%s\r\n账号：%s\r\n密码：%s\r\n有效期：%s\r\n权限：%s'
+            % (url, name, pw, ttl_text(days), perms_text(perms)))
+    copied = copy_to_clipboard(text)
+    log_status('临时账号已创建：%s（%s，%s）%s'
+               % (name, ttl_text(days), perms_text(perms),
+                  '· 信息已复制' if copied else ''))
+    switch_view('devices')
+
+
+def gen_temp_name():
+    """生成不重复的临时账号名，如 临时_1206_ab12。"""
+    stamp = time.strftime('%m%d')
+    existing = {a.get('name', '') for a in STATE.get('accounts', [])}
+    for _ in range(30):
+        suffix = ''.join(random.choice('abcdefghijkmnpqrstuvwxyz23456789') for _ in range(4))
+        name = '临时_%s_%s' % (stamp, suffix)
+        if name not in existing:
+            return name
+    return None
 
 
 def admin_account_set_pw(aid):
@@ -4105,8 +4330,11 @@ def admin_account_set_pw(aid):
     if not ok or not obj.get('ok'):
         show_error('修改密码失败', obj)
         return
+    creds_remember(aid, acc.get('name', ''), pw.strip())
     log_status('账号「%s」密码已更新' % acc.get('name', ''))
     load_accounts()
+
+
 
 
 def admin_account_toggle(aid):
@@ -4137,6 +4365,7 @@ def admin_account_del(aid):
         show_error('删除账号失败', obj)
         return
     log_status('账号「%s」已删除' % acc.get('name', ''))
+    creds_forget(aid)
     if STATE.get('account_filter') == aid:
         STATE['account_filter'] = ''
     load_accounts()
@@ -5124,6 +5353,7 @@ def create_views(hwnd):
 
     # 账号视图：账号与权限 / 登录设备 / 后台操作记录
     btn(hwnd, '新建账号', CID_D_NEW, 'devices', 'primary')
+    btn(hwnd, '一键临时账号', CID_D_TEMP, 'devices', 'default')
     btn(hwnd, '刷新', CID_D_REFRESH, 'devices', 'default')
     h = label(hwnd, '账号与权限', 'devices', 0)
     if FONT_BOLD:
@@ -5485,6 +5715,7 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_C_IMG: chat_send_media,
             CID_C_CLEAR: chat_clear,
             CID_D_NEW: admin_account_add,
+            CID_D_TEMP: admin_account_temp,
             CID_D_APPROVE: lambda: device_action('approve'),
             CID_D_DENY: lambda: device_action('remove'),
             CID_D_NOTE: lambda: device_action('note'),
