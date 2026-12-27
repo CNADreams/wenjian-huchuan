@@ -849,7 +849,7 @@ COOKIE_FILE = os.path.join(CFG_DIR, '.native_cookie')
 DEVID_FILE = os.path.join(CFG_DIR, '.native_devid')
 
 STATE = {
-    'base': 'http://127.0.0.1:8080',
+    'base': '%s://127.0.0.1:8080' % SCHEME,
     'hwnd': None, 'view': 'files', 'file_mode': 'files',
     'cur': '', 'entries': [], 'texts': [],
     'nav': [], 'reg': {}, 'active': None,
@@ -858,10 +858,17 @@ STATE = {
     'who': '管理员', 'who_role': 'owner', 'who_acc': False, 'share_root': '',
     'accounts': [], 'account_logins': [], 'audit_rows': [], 'account_filter': '',
 }
+TLS_ENABLED = (os.environ.get('PS_TLS') or '').strip() == '1'
+SCHEME = 'https' if TLS_ENABLED else 'http'
+_TLS_CTX = None
+if TLS_ENABLED:
+    import ssl
+    _TLS_CTX = ssl._create_unverified_context()  # 仅用于本机自签证书的 127.0.0.1 回环连接
+
 JAR = http.cookiejar.CookieJar()
 OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(JAR),
-    urllib.request.HTTPSHandler(context=None),
+    urllib.request.HTTPSHandler(context=_TLS_CTX),
 )
 OPENER.addheaders = [('User-Agent', 'PhoneShare-Native/10.0')]
 
@@ -977,19 +984,19 @@ def detect_base(argv):
             with open(fp, encoding='utf-8') as f:
                 obj = json.load(f) if fp.endswith('.json') else {}
             if isinstance(obj, dict) and obj.get('port'):
-                candidates.append('http://127.0.0.1:%s' % obj['port'])
+                candidates.append('%s://127.0.0.1:%s' % (SCHEME, obj['port']))
             else:
                 s = f.read().strip()
                 if s.isdigit():
-                    candidates.append('http://127.0.0.1:' + s)
+                    candidates.append('%s://127.0.0.1:' % SCHEME + s)
         except Exception:
             pass
-    candidates += ['http://127.0.0.1:8080', 'http://127.0.0.1:8081', 'http://127.0.0.1:8082']
+    candidates += ['%s://127.0.0.1:%d' % (SCHEME, p) for p in (8080, 8081, 8082)]
     for base in dict.fromkeys(candidates):
         STATE['base'] = base
         JAR.clear()
         try:
-            with urllib.request.urlopen(base + '/api/settings', timeout=1.5) as r:
+            with OPENER.open(base + '/api/settings', timeout=1.5) as r:
                 if r.status == 200:
                     return base
         except urllib.error.HTTPError as e:
@@ -1106,19 +1113,28 @@ def save_prefs():
 
 
 def cache_dir():
-    """本机缓存目录（缩略图原图缓存、分享二维码等临时文件），可在「系统设置」更换。"""
-    d = (PREFS.get('cache_dir') or '').strip()
-    if not d:
-        d = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
+    """本机缓存目录（缩略图原图缓存、分享二维码等临时文件），可在「系统设置」更换。
+
+    默认落在程序数据目录（经 AppData 联接指向 D 盘），避免更新或重建偏好后回到 C 盘 TEMP；
+    仅当数据目录不可写时才回退到系统临时目录。
+    """
+    data_cache = os.path.join(CFG_DIR, '预览缓存')
+    d = (PREFS.get('cache_dir') or '').strip() or data_cache
     try:
         os.makedirs(d, exist_ok=True)
+        return d
+    except OSError:
+        pass
+    try:
+        os.makedirs(data_cache, exist_ok=True)
+        return data_cache
     except OSError:
         d = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), '手机互传预览')
         try:
             os.makedirs(d, exist_ok=True)
         except OSError:
             pass
-    return d
+        return d
 
 
 def app_dir():
@@ -1128,11 +1144,14 @@ def app_dir():
 
 
 def launcher_exe():
-    for p in (os.path.join(app_dir(), '手机互传.exe'),
-              r'D:\Program Files (x86)\手机互传\手机互传.exe'):
+    candidates = [os.path.join(app_dir(), '手机互传.exe')]
+    extra = (os.environ.get('PS_INSTALL_DIR') or '').strip()
+    if extra:
+        candidates.append(os.path.join(extra, '手机互传.exe'))
+    for p in candidates:
         if os.path.isfile(p):
             return p
-    return os.path.join(app_dir(), '手机互传.exe')
+    return candidates[0]
 
 
 def autostart_state():
@@ -2432,10 +2451,14 @@ def load_deleted():
 
 
 def do_search():
-    kw = input_box(STATE['hwnd'], '搜索文件', '输入文件名关键词：')
+    kw = input_box(STATE['hwnd'], '搜索文件', '输入文件名或内容关键词：')
     if not kw:
         return
-    ok, obj, _ = api('GET', '/api/search?q=' + q(kw) + '&limit=300')
+    MB_YESNO, MB_DEFN2, IDYES = 0x4, 0x20, 6
+    scope = 'content' if msgbox(
+        '是否同时搜索文本文件内容？\n选「否」只按文件名搜索（更快）。',
+        TITLE, MB_YESNO | MB_ICONQUESTION | MB_DEFN2) == IDYES else 'name'
+    ok, obj, _ = api('GET', '/api/search?q=' + q(kw) + '&limit=300&scope=' + scope)
     if not ok or not obj.get('ok'):
         show_error('搜索失败', obj)
         return
@@ -2445,9 +2468,10 @@ def do_search():
              '' if e.get('type') == 'dir' else e.get('size_h', ''),
              fmt_time(e.get('mtime')), e.get('path', '')) for e in STATE['entries']]
     grid_reset()
-    set_text(STATE['hwnd'], '搜索「%s」的结果' % kw, CID_ADDR)
+    label = '搜索「%s」%s的结果' % (kw, '（含内容）' if scope == 'content' else '')
+    set_text(STATE['hwnd'], label, CID_ADDR)
     update_file_toolbar()
-    log_status('搜索「%s」：%d 条结果' % (kw, len(rows)))
+    log_status('%s：%d 条结果' % (label, len(rows)))
 
 
 def update_file_toolbar():
@@ -2510,14 +2534,20 @@ def selected_file():
     return es[0] if es else None
 
 
-def upload_paths(paths, target=None):
-    """把本地文件逐个上传到服务端目录（默认当前目录），返回 (成功数, 失败数)。"""
+def upload_paths(paths, target=None, entries=None):
+    """把本地文件逐个上传到服务端目录（默认当前目录），返回 (成功数, 失败数)。
+
+    entries 可传 [(本地路径, 相对子目录)]，用于拖入文件夹时保留目录层级。
+    """
     if target is None:
         target = STATE['cur'] if STATE['file_mode'] == 'files' else ''
+    if entries is None:
+        entries = [(fp, '') for fp in (paths or [])]
     done, fail = 0, 0
-    for fp in paths:
+    for fp, rel_dir in entries:
         name = os.path.basename(fp)
-        log_status('上传中：%s' % name)
+        sub = (os.path.join(target, rel_dir) if rel_dir else target).replace('\\', '/')
+        log_status('上传中：%s' % (rel_dir + '/' + name if rel_dir else name))
         try:
             with open(fp, 'rb') as f:
                 data = f.read()
@@ -2525,7 +2555,7 @@ def upload_paths(paths, target=None):
             msgbox('读取文件失败：%s\n%s' % (name, e), TITLE, MB_OK | MB_ICONWARNING)
             fail += 1
             continue
-        ok, obj, _ = api('POST', '/api/upload?path=%s&name=%s' % (q(target), q(name)),
+        ok, obj, _ = api('POST', '/api/upload?path=%s&name=%s&mkdir=1' % (q(sub), q(name)),
                          data=data, ctype='application/octet-stream')
         if ok and obj.get('ok'):
             done += 1
@@ -2970,27 +3000,39 @@ def open_image_viewer(entry):
 _DROP_PROCS = []
 
 
-def do_drop_files(hdrop):
-    count = int(shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0))
-    files, dirs = [], 0
-    for i in range(count):
-        buf = ctypes.create_unicode_buffer(1024)
-        shell32.DragQueryFileW(hdrop, i, ctypes.cast(buf, wintypes.LPWSTR), 1024)
-        p = buf.value
+def collect_dropped_files(paths):
+    """展开拖入的文件与文件夹，返回 ([(本地文件, 相对子目录)], 文件夹数)。"""
+    entries, dirs = [], 0
+    for p in paths:
         if os.path.isfile(p):
-            files.append(p)
+            entries.append((p, ''))
         elif os.path.isdir(p):
             dirs += 1
+            root = os.path.dirname(os.path.abspath(p.rstrip('\\/')))
+            for dirpath, _dirnames, filenames in os.walk(p):
+                rel = os.path.relpath(dirpath, root)
+                rel = '' if rel == '.' else rel.replace('\\', '/')
+                for fn in filenames:
+                    entries.append((os.path.join(dirpath, fn), rel))
+    return entries, dirs
+
+
+def do_drop_files(hdrop):
+    count = int(shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0))
+    paths = []
+    for i in range(count):
+        buf = ctypes.create_unicode_buffer(32768)
+        shell32.DragQueryFileW(hdrop, i, ctypes.cast(buf, wintypes.LPWSTR), 32768)
+        if buf.value:
+            paths.append(buf.value)
     shell32.DragFinish(hdrop)
-    if not files:
-        if dirs:
-            msgbox('暂不支持直接拖入文件夹，请打开文件夹后拖入其中的文件',
-                   TITLE, MB_OK | MB_ICONINFORMATION)
+    entries, dirs = collect_dropped_files(paths)
+    if not entries:
         return
-    done, fail = upload_paths(files)
+    done, fail = upload_paths(None, entries=entries)
     if STATE['file_mode'] == 'files':
         load_dir(STATE['cur'])
-    extra = '；忽略了 %d 个文件夹' % dirs if dirs else ''
+    extra = '（含 %d 个文件夹）' % dirs if dirs else ''
     log_status('拖拽上传完成：成功 %d 个，失败 %d 个%s' % (done, fail, extra))
 
 
@@ -3036,7 +3078,7 @@ def load_share():
     ok3, smb, _ = api('GET', '/api/smb_status')
     public = sh.get('public', '') if ok and sh.get('ok') else ''
     port = sh.get('port', '') if ok and sh.get('ok') else ''
-    lan = 'http://127.0.0.1:%s' % port if port else STATE['base']
+    lan = '%s://127.0.0.1:%s' % (SCHEME, port) if port else STATE['base']
     has_token = bool(ok2 and st.get('ok') and st.get('has_token'))
     smb_on = bool(ok3 and smb.get('ok') and smb.get('share'))
     acc = smb.get('account_name', '') if ok3 and smb.get('ok') else ''

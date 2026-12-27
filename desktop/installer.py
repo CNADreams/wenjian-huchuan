@@ -26,6 +26,10 @@ def res_dir():
 
 
 def default_dir():
+    """默认安装目录优先放在 D 盘，避免程序和数据分散到 C 盘。"""
+    for root in ('D:\\', 'E:\\'):
+        if os.path.isdir(root):
+            return os.path.join(root, 'Program Files (x86)', APP)
     base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
     return os.path.join(base, APP)
 

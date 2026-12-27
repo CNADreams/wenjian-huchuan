@@ -34,6 +34,8 @@ port.txt
 share_dir.txt
 .session_key
 账号口令.json
+tls_cert.pem
+tls_key.pem
 server.log
 cloudflared.log
 cloudflared.log.err

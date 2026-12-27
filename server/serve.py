@@ -233,6 +233,7 @@ import base64
 import tempfile
 import subprocess
 import queue
+import ssl
 from http.server import BaseHTTPRequestHandler
 
 
@@ -343,8 +344,28 @@ def accounts_save(lst):
     os.replace(tmp, ACCOUNTS_FILE)
 
 
+# 口令哈希：新数据统一使用 PBKDF2-HMAC-SHA256，兼容历史单次 SHA-256 并在验证成功后自动升级。
+PBKDF2_ITER = 120000
+PBKDF2_PREFIX = 'pbkdf2$%d$' % PBKDF2_ITER
+
+
+def pbkdf2_hash(material, salt):
+    return PBKDF2_PREFIX + hashlib.pbkdf2_hmac(
+        'sha256', material.encode('utf-8'), str(salt).encode('utf-8'),
+        PBKDF2_ITER).hex()
+
+
 def account_hash(salt, pw):
-    return hashlib.sha256(('%s|%s' % (salt, pw)).encode('utf-8')).hexdigest()
+    return pbkdf2_hash('%s|%s' % (salt, pw), salt)
+
+
+def verify_account_hash(salt, pw, stored):
+    """返回 (是否匹配, 是否为需升级的旧哈希)。"""
+    stored = str(stored or '')
+    if stored.startswith('pbkdf2$'):
+        return hmac.compare_digest(account_hash(salt, pw), stored), False
+    legacy = hashlib.sha256(('%s|%s' % (salt, pw)).encode('utf-8')).hexdigest()
+    return hmac.compare_digest(legacy, stored), True
 
 
 def account_secret(acc):
@@ -533,7 +554,7 @@ MAX_GUEST_UPLOAD = 2 * 1024 ** 3  # 访客单文件上限 2GB
 ZIPDIR = os.path.join(BASE, '_zipcache')
 UPCHUNK_DIR = os.path.join(BASE, '_uploadcache')
 COOKIE = 'psauth'
-VERSION = '11.0'
+VERSION = '11.1.3'
 
 # ---- 登录凭证签名（v6.13）----
 # Cookie 里不再放口令本身，放的是「用本机密钥对口令做的签名」。
@@ -935,7 +956,11 @@ def lock_save(d):
 
 
 def lock_hash(cfg, pw):
-    return hashlib.sha256((cfg.get('salt', '') + (pw or '')).encode('utf-8')).hexdigest()
+    salt = str(cfg.get('salt', ''))
+    stored = str(cfg.get('hash', ''))
+    if stored.startswith('pbkdf2$'):
+        return pbkdf2_hash(salt + (pw or ''), salt)
+    return hashlib.sha256((salt + (pw or '')).encode('utf-8')).hexdigest()
 
 
 def sync_lock_from_password(pw):
@@ -944,10 +969,13 @@ def sync_lock_from_password(pw):
     if not cfg:
         return
     if eq(lock_hash(cfg, pw), cfg.get('hash', '')):
+        if not str(cfg.get('hash', '')).startswith('pbkdf2$'):
+            cfg['hash'] = pbkdf2_hash(str(cfg.get('salt', '')) + (pw or ''), cfg.get('salt', ''))
+            lock_save(cfg)
         return
-    salt = os.urandom(8).hex()
+    salt = os.urandom(16).hex()
     cfg['salt'] = salt
-    cfg['hash'] = hashlib.sha256((salt + pw).encode('utf-8')).hexdigest()
+    cfg['hash'] = pbkdf2_hash(salt + (pw or ''), salt)
     cfg['token'] = hashlib.sha256(os.urandom(32)).hexdigest()[:32]
     lock_save(cfg)
     log('  -> 保险箱已统一到管理员口令码')
@@ -2242,8 +2270,9 @@ padding:4px 9px;font-size:11.5px;cursor:pointer;flex:none;white-space:nowrap}
   <div class="bar">
     <div class="search">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16.2 16.2 20 20"/></svg>
-      <input id="kw" type="search" placeholder="搜索文件名" onkeydown="if(event.key==='Enter')doSearch()">
+      <input id="kw" type="search" placeholder="搜索文件名或内容" onkeydown="if(event.key==='Enter')doSearch()">
     </div>
+    <label style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;font-size:13px;cursor:pointer"><input id="kw-scope" type="checkbox"> 搜内容</label>
     <button class="sq" onclick="doSearch()">搜索</button>
   </div>
   <div class="bar" id="selectbar">
@@ -3006,8 +3035,9 @@ function load(path){
 function doSearch(){
   var kw=($('kw').value||'').trim();
   if(!kw){ toast('请输入关键词'); return }
-  toast('搜索中…');
-  fetch(u('/api/search?q='+q(kw))).then(function(r){
+  var scope=($('kw-scope')&&$('kw-scope').checked)?'content':'name';
+  toast(scope==='content'?'正在检索文件内容…':'搜索中…');
+  fetch(u('/api/search?q='+q(kw)+'&scope='+scope)).then(function(r){
     if(r.status===401||r.status===429){ location.href='/'; return null }
     return r.json()
   }).then(function(d){
@@ -3018,8 +3048,8 @@ function doSearch(){
     // 选中栏由 updateSelectionUI 控制显隐
     setCrumb([{text:'← 返回目录',fn:function(){load(cur);return false}},
               {sep:true},
-              {text:'搜索「'+d.q+'」',fn:function(){return false}}]);
-    renderList(d.entries, '没有找到文件名包含「'+d.q+'」的文件');
+              {text:'搜索「'+d.q+'」'+(d.scope==='content'?'（含内容）':''),fn:function(){return false}}]);
+    renderList(d.entries, '没有找到'+(d.scope==='content'?'文件名或内容':'文件名')+'包含「'+d.q+'」的文件');
     $('infotxt').textContent = d.entries.length + ' 项结果'
       + (d.truncated ? '（已达上限 '+d.limit+' 条，请换更具体的词）' : '');
   }).catch(function(){ toast('网络错误') });
@@ -5526,7 +5556,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 acc = accounts_find_by_name(uname)
                 if acc and acc.get('enabled', True):
                     salt = str(acc.get('salt', ''))
-                    if hmac.compare_digest(account_hash(salt, k), str(acc.get('hash', ''))):
+                    ok, legacy = verify_account_hash(salt, k, acc.get('hash', ''))
+                    if ok:
+                        if legacy:
+                            # 历史 SHA-256 账号在首次登录成功后升级为 PBKDF2，再按新哈希签发凭证
+                            accs = accounts_load()
+                            target = next((a for a in accs if a.get('id') == acc.get('id')), None)
+                            if target is not None:
+                                target['salt'] = salt or os.urandom(16).hex()
+                                target['hash'] = account_hash(target['salt'], k)
+                                accounts_save(accs)
+                                acc = target
                         role, secret = 'guest', account_secret(acc)
                         acc_name = acc.get('name', '')
                         acc_obj = acc
@@ -6349,7 +6389,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                'retain_days': DEL_RETAIN_DAYS})
 
     def api_search(self):
-        """按文件名搜索（只搜文件名，不搜内容），最多返回 limit 条"""
+        """按文件名搜索；传 scope=content 时同时检索文本文件内容，最多返回 limit 条。"""
         if self.need_perm('view'):
             return
         qs = self.query()
@@ -6360,19 +6400,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             limit = max(1, min(1000, int(qs.get('limit', 300))))
         except ValueError:
             limit = 300
+        scope = 'content' if (qs.get('scope') == 'content'
+                              or str(qs.get('content', '')).lower() in ('1', 'yes', 'true')) else 'name'
         needle = kw.lower()
         lockd = self.lock_dir()
         allow_locked = bool(lockd) and self.unlocked() and getattr(self, 'role', 'owner') == 'owner'
         out = []
         truncated = False
+        scanned = 0
         for root, dirs, files in os.walk(ROOT):
             dirs.sort()
+            dirs[:] = [x for x in dirs if x not in ('thumbcache', '_uploadcache', '_zipcache', 'deleted', 'cfgbak')]
             if lockd and not allow_locked and rel_of(root) == '':
                 dirs[:] = [x for x in dirs if x != lockd]
             for n in sorted(files):
-                if needle not in n.lower():
-                    continue
                 fp = os.path.join(root, n)
+                hit = needle in n.lower()
+                if not hit and scope == 'content' and scanned < 2000:
+                    scanned += 1
+                    try:
+                        if os.path.getsize(fp) <= 2 * 1024 * 1024:
+                            with open(fp, 'rb') as f:
+                                raw = f.read()
+                            if b'\x00' not in raw:
+                                for enc in ('utf-8', 'gbk'):
+                                    try:
+                                        if needle in raw.decode(enc).lower():
+                                            hit = True
+                                            break
+                                    except UnicodeDecodeError:
+                                        pass
+                    except OSError:
+                        pass
+                if not hit:
+                    continue
                 if lockd and not allow_locked:
                     r = rel_of(fp)
                     if r == lockd or r.startswith(lockd + '/'):
@@ -6396,7 +6457,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if truncated:
                 break
         out.sort(key=lambda e: e['name'].lower())
-        return self.send_json({'ok': True, 'q': kw, 'entries': out,
+        return self.send_json({'ok': True, 'q': kw, 'entries': out, 'scope': scope,
                                'truncated': truncated, 'limit': limit})
 
     def api_file(self):
@@ -7667,6 +7728,33 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+def ensure_tls_cert():
+    """准备 HTTPS 证书：优先 PS_TLS_CERT/PS_TLS_KEY，否则在数据目录生成自签证书。"""
+    env_cert = (os.environ.get('PS_TLS_CERT') or '').strip()
+    env_key = (os.environ.get('PS_TLS_KEY') or '').strip()
+    if env_cert or env_key:
+        if env_cert and env_key and os.path.isfile(env_cert) and os.path.isfile(env_key):
+            return env_cert, env_key
+        return None, None
+    cert = os.path.join(BASE, 'tls_cert.pem')
+    key = os.path.join(BASE, 'tls_key.pem')
+    if os.path.isfile(cert) and os.path.isfile(key):
+        return cert, key
+    if not shutil.which('openssl'):
+        return None, None
+    try:
+        cmd = ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+               '-keyout', key, '-out', cert, '-days', '3650',
+               '-subj', '/CN=PhoneShare',
+               '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1']
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and os.path.isfile(cert) and os.path.isfile(key):
+            return cert, key
+    except Exception as e:
+        log('  !! 生成自签证书失败：%s' % e)
+    return None, None
+
+
 if __name__ == '__main__':
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -7689,7 +7777,26 @@ if __name__ == '__main__':
     sweep_thumbs()
     sweep_deleted()
     sync_public_addr()
-    log('服务启动 v%s  监听 0.0.0.0:%d  目录 %s  回收站 %s  缩略图 %s  口令 %s  失败策略 %d 次/%d 秒  手机访问 http://%s:%d'
-        % (VERSION, PORT, ROOT, DELDIR, '可用' if HAS_PIL else '不可用', '已启用' if tok else '未设置', mf, ls, ip_local, PORT))
+    # 可选 HTTPS：设置 PS_TLS=1 或命令行带 --https 时启用，默认保持明文 HTTP。
+    use_tls = ('--https' in sys.argv) or (os.environ.get('PS_TLS') or '').strip() == '1'
+    cert_file = key_file = None
+    if use_tls:
+        cert_file, key_file = ensure_tls_cert()
+        if not cert_file:
+            log('  !! 已请求 HTTPS 但证书不可用，继续以明文 HTTP 启动')
+            use_tls = False
     with Server(('0.0.0.0', PORT), Handler) as httpd:
+        raw_sock = httpd.socket
+        if use_tls:
+            try:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+                httpd.socket = ctx.wrap_socket(raw_sock, server_side=True)
+            except Exception as e:
+                httpd.socket = raw_sock
+                log('  !! TLS 包裹失败（%s），回退明文 HTTP' % e)
+                use_tls = False
+        scheme = 'https' if use_tls else 'http'
+        log('服务启动 v%s  监听 0.0.0.0:%d  目录 %s  回收站 %s  缩略图 %s  口令 %s  失败策略 %d 次/%d 秒  手机访问 %s://%s:%d'
+            % (VERSION, PORT, ROOT, DELDIR, '可用' if HAS_PIL else '不可用', '已启用' if tok else '未设置', mf, ls, scheme, ip_local, PORT))
         httpd.serve_forever()

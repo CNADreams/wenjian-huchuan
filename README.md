@@ -30,7 +30,20 @@ requirements.txt
 tools/
   run_server.py             一键启动辅助脚本（创建配置、选端口、启动并打开浏览器）
   diagnose.py               一键检测修复脚本（检查依赖、配置、端口与服务状态）
+tests/
+  test_serv_integration.py  服务端隔离集成测试（口令升级、内容搜索、可选 HTTPS）
+  test_desktop_helpers.py   桌面端纯函数与仓库安全约束测试
 ```
+
+运行自动化测试：`python -m unittest discover -s tests -v`。
+
+## v11.2.0 改进（待打包发布）
+
+- 口令哈希升级为 PBKDF2-HMAC-SHA256，兼容旧哈希并在首次登录成功后自动升级。
+- 服务端可选 HTTPS（`PS_TLS=1` 或 `--https`），自动生成自签证书，默认 HTTP 行为不变。
+- 桌面默认缓存目录落在程序数据目录，安装器默认安装目录优先 D 盘，去除 `launcher_exe()` 硬编码盘符路径。
+- 桌面端支持拖入文件夹并保留目录层级上传；搜索支持 `scope=content` 文本内容检索（网页与桌面端均有入口）。
+- 服务端与桌面端版本标识统一，并新增 `tests/` 自动化测试。
 
 ## 桌面版 v11.1.3 加固
 
