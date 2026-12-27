@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v11.1.3 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v11.2.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '11.1.3'
+VER = '11.2.0'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32

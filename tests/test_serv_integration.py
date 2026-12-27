@@ -126,7 +126,7 @@ class ServerIntegrationTest(unittest.TestCase):
 
     def test_version_header(self):
         _, _, headers = req_json(self.opener, self.url, '/api/setup_status')
-        self.assertTrue(headers.get('Server', '').startswith('PhoneShare/11.1.3'))
+        self.assertTrue(headers.get('Server', '').startswith('PhoneShare/11.2.0'))
 
     def test_new_account_uses_pbkdf2(self):
         code, obj, _ = req_json(self.opener, self.url, '/api/account_add',
