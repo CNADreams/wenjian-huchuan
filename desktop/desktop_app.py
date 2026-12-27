@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v11.1.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v11.1.1 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '11.1.0'
+VER = '11.1.1'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -3771,6 +3771,41 @@ def copy_account_info(aid, name=None):
         msgbox('复制失败，请手动记录：\r\n\r\n%s' % text, TITLE, MB_OK | MB_ICONWARNING)
 
 
+def copy_account_password(aid):
+    """一键复制账号当前密码（只复制密码文本，不弹窗）。"""
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_accounts()
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    name = (acc or {}).get('name', '')
+    pw = (creds_load().get(aid) or {}).get('pass', '')
+    if not pw:
+        log_status('账号「%s」本机未留档密码，请先点「随机密码」或「改密码」' % name)
+        return
+    if copy_to_clipboard(pw):
+        log_status('已复制账号「%s」的密码' % name)
+    else:
+        msgbox('复制失败，请手动记录密码：%s' % pw, TITLE, MB_OK | MB_ICONWARNING)
+
+
+def admin_account_random_pw(aid):
+    """一键为账号生成随机密码，同步本地留档并自动复制新密码。"""
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    if not acc:
+        load_admin()
+        return
+    pw = random_password(10)
+    ok, obj, _ = post('/api/account_set', id=aid, **{'pass': pw})
+    if not ok or not obj.get('ok'):
+        show_error('设置随机密码失败', obj)
+        return
+    creds_remember(aid, acc.get('name', ''), pw)
+    copied = copy_to_clipboard(pw)
+    log_status('账号「%s」随机密码已设置%s' % (
+        acc.get('name', ''), '并已复制到剪贴板' if copied else '：%s' % pw))
+    load_accounts()
+
+
 def choose_perms_dialog(owner, current=None):
     """账号权限复选框；返回权限列表，取消返回 None。"""
     current = set(current or [])
@@ -3874,6 +3909,7 @@ def load_accounts():
     ok, acc, _ = api('GET', '/api/accounts')
     accounts = list(acc.get('items', [])) if ok and acc.get('ok') else []
     STATE['accounts'] = accounts
+    creds = creds_load()
     rows = []
     for a in accounts:
         aid = a.get('id', '')
@@ -3888,16 +3924,22 @@ def load_accounts():
         else:
             badge = ('启用', COL_OK, COL_OK2)
             meta = '已启用'
+        rec = creds.get(aid) or {}
+        pw_show = rec.get('pass') or '本机未留档（点「改密码」后可显示）'
+        note_part = ('备注：%s · ' % a.get('note', '')) if a.get('note') else ''
         rows.append({
             'key': 'acc:' + aid, 'title': a.get('name', ''),
-            'body': ('备注：' + a.get('note', '')) if a.get('note') else '未填备注',
-            'desc': '权限：%s · 有效期：%s · 创建 %s · 最近登录 %s' % (
+            'body': '账号：%s · 密码：%s' % (a.get('name', ''), pw_show),
+            'desc': note_part + '权限：%s · 有效期：%s · 创建 %s · 最近登录 %s' % (
                 perms_text(a.get('perms')), ttl_desc(a), date_short(a.get('created')) or '-',
                 fmt_time(a.get('last')) if a.get('last') else '从未登录'),
             'meta': meta,
             'badge': badge,
             'avatar': {'text': (a.get('name', '') or '?')[:1], 'color': chat_color(a.get('name', ''))},
-            'actions': [('复制', 'primary', 'copy:' + aid), ('改密码', 'default', 'pw:' + aid),
+            'actions': [('复制', 'primary', 'copy:' + aid),
+                        ('复制密码', 'default', 'copypw:' + aid),
+                        ('随机密码', 'primary', 'randpw:' + aid),
+                        ('改密码', 'default', 'pw:' + aid),
                         ('权限', 'default', 'perms:' + aid), ('有效期', 'default', 'ttl:' + aid),
                         ('备注', 'default', 'note:' + aid), ('登录设备', 'default', 'logins:' + aid),
                         ('停用' if enabled else '启用', 'default', 'toggle:' + aid),
@@ -3942,6 +3984,10 @@ def account_row_action(row, key):
         return
     if action == 'copy':
         copy_account_info(aid)
+    elif action == 'copypw':
+        copy_account_password(aid)
+    elif action == 'randpw':
+        admin_account_random_pw(aid)
     elif action == 'pw':
         admin_account_set_pw(aid)
     elif action == 'ttl':
@@ -4321,9 +4367,11 @@ def admin_account_set_pw(aid):
     if not acc:
         load_admin()
         return
-    pw = input_box(STATE['hwnd'], '重置账号密码',
-                   '为账号「%s」设置新密码（至少 6 位；改后旧密码与已登录设备立即失效）：' % acc.get('name', ''),
-                   '', password=True)
+    cur_pw = (creds_load().get(aid) or {}).get('pass')
+    tip = '为账号「%s」设置新密码（至少 6 位；改后旧密码与已登录设备立即失效）' % acc.get('name', '')
+    if cur_pw:
+        tip += '；当前密码：%s' % cur_pw
+    pw = input_box(STATE['hwnd'], '重置账号密码', tip + '：', '', password=True)
     if not pw:
         return
     ok, obj, _ = post('/api/account_set', id=aid, **{'pass': pw.strip()})
