@@ -2,6 +2,12 @@
 
 本文件按版本号汇总已发布的改动，内容依据本仓库 GitHub Releases 的发布说明整理。安装包文件名与发布版本一一对应。
 
+## v11.1.2（2026-12-27）
+
+安装包：`PhoneShare-Desktop-Setup-v11.1.2.exe`
+
+- 修复 v11.1.1 安装包中 Windows 启动器缺少 `pystray` 依赖而无法启动的问题；两个启动器相关 spec 显式声明 `pystray`、`PIL.Image` 与 `PIL.ImageDraw`，并重新打包验证窗口正常显示。
+
 ## v11.1.1（2026-12-27）
 
 安装包：`PhoneShare-Desktop-Setup-v11.1.1.exe`
