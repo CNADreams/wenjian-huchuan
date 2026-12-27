@@ -848,6 +848,13 @@ CFG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 COOKIE_FILE = os.path.join(CFG_DIR, '.native_cookie')
 DEVID_FILE = os.path.join(CFG_DIR, '.native_devid')
 
+TLS_ENABLED = (os.environ.get('PS_TLS') or '').strip() == '1'
+SCHEME = 'https' if TLS_ENABLED else 'http'
+_TLS_CTX = None
+if TLS_ENABLED:
+    import ssl
+    _TLS_CTX = ssl._create_unverified_context()  # 仅用于本机自签证书的 127.0.0.1 回环连接
+
 STATE = {
     'base': '%s://127.0.0.1:8080' % SCHEME,
     'hwnd': None, 'view': 'files', 'file_mode': 'files',
@@ -858,12 +865,6 @@ STATE = {
     'who': '管理员', 'who_role': 'owner', 'who_acc': False, 'share_root': '',
     'accounts': [], 'account_logins': [], 'audit_rows': [], 'account_filter': '',
 }
-TLS_ENABLED = (os.environ.get('PS_TLS') or '').strip() == '1'
-SCHEME = 'https' if TLS_ENABLED else 'http'
-_TLS_CTX = None
-if TLS_ENABLED:
-    import ssl
-    _TLS_CTX = ssl._create_unverified_context()  # 仅用于本机自签证书的 127.0.0.1 回环连接
 
 JAR = http.cookiejar.CookieJar()
 OPENER = urllib.request.build_opener(
