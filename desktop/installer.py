@@ -16,7 +16,7 @@ import string
 import native_ui
 
 APP = '手机互传'
-VER = '11.1.2'
+VER = '11.1.3'
 LAUNCHER = APP + '.exe'
 SERVICE = 'pstool-service.exe'
 
@@ -169,7 +169,17 @@ def setup_user_data():
         except OSError:
             pass
 
+    # 覆盖安装时保留用户此前自定义的共享文件夹，避免更新把它恢复为默认路径
     cfg = os.path.join(cfg_dir, 'desktop.json')
+    if not web_cfg and os.path.isfile(cfg):
+        try:
+            with open(cfg, encoding='utf-8') as f:
+                prev = json.load(f)
+            prev_share = str((prev or {}).get('share') or '').strip()
+            if prev_share and os.path.isdir(prev_share):
+                share = prev_share
+        except (OSError, ValueError):
+            pass
     with open(cfg, 'w', encoding='utf-8') as f:
         json.dump({'share': share, 'port': 8080, 'autostart': True, 'done': True},
                   f, ensure_ascii=False, indent=2)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v11.1.2 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v11.1.3 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '11.1.2'
+VER = '11.1.3'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -1059,7 +1059,9 @@ CLOSE_TXT = {'ask': '每次询问', 'background': '最小化到托盘（后台�
 
 
 def load_prefs():
+    """读取桌面偏好；配置文件缺失时立即落盘默认设置，便于后续修改稳定保存。"""
     d = {'cache_dir': '', 'close_action': 'ask'}
+    bad = False
     try:
         with open(PREFS_FILE, encoding='utf-8') as f:
             obj = json.load(f)
@@ -1068,19 +1070,39 @@ def load_prefs():
                 d['cache_dir'] = obj['cache_dir']
             if obj.get('close_action') in CLOSE_TXT:
                 d['close_action'] = obj['close_action']
-    except (OSError, ValueError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        bad = True
     PREFS.update(d)
+    if bad:
+        log_status('本地设置文件损坏，已按默认设置运行；重新修改后将覆盖恢复')
+    elif not os.path.isfile(PREFS_FILE):
+        save_prefs()
     return PREFS
 
 
 def save_prefs():
+    """原子写入并读回校验，避免更新或异常退出导致缓存目录设置丢失。"""
     try:
         os.makedirs(CFG_DIR, exist_ok=True)
-        with open(PREFS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(PREFS, f, ensure_ascii=False, indent=1)
-    except OSError as ex:
+        tmp = PREFS_FILE + '.tmp'
+        payload = {'cache_dir': str(PREFS.get('cache_dir') or ''),
+                   'close_action': str(PREFS.get('close_action') or 'ask')}
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PREFS_FILE)
+        with open(PREFS_FILE, encoding='utf-8') as f:
+            back = json.load(f)
+        if back.get('cache_dir') != payload['cache_dir'] or \
+                back.get('close_action') != payload['close_action']:
+            raise OSError('写入后校验不一致')
+        return True
+    except (OSError, ValueError) as ex:
         log_status('保存本地设置失败：%s' % ex)
+        return False
 
 
 def cache_dir():
@@ -4169,7 +4191,11 @@ def system_row_action(row, key):
         if not folder:
             return
         PREFS['cache_dir'] = folder
-        save_prefs()
+        if not save_prefs():
+            msgbox('缓存位置未能保存到本机设置文件，重启后可能恢复默认。\r\n'
+                   '请检查 %s 的写入权限。' % PREFS_FILE,
+                   TITLE, MB_OK | MB_ICONWARNING)
+            return
         if STATE.get('grid'):
             grid_free_assets()
             grid_reset()
