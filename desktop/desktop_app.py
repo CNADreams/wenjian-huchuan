@@ -534,8 +534,11 @@ class PAINTSTRUCT(ctypes.Structure):
 
 
 class MSG(ctypes.Structure):
+    # 64 位下 MSG 末尾有 lPrivate(DWORD)，结构体共 56 字节；缺了它
+    # GetMessageW 会越界写 8 字节，堆损坏后随机 access violation 崩溃
     _fields_ = [('hwnd', HWND), ('message', UINT), ('wParam', WPARAM),
-                ('lParam', LPARAM), ('time', DWORD), ('pt', wintypes.POINT)]
+                ('lParam', LPARAM), ('time', DWORD), ('pt', wintypes.POINT),
+                ('lPrivate', DWORD)]
 
 
 class LOGFONTW(ctypes.Structure):

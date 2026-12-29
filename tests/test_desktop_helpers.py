@@ -44,6 +44,13 @@ class DesktopHelpersTest(unittest.TestCase):
             names = sorted(os.path.basename(fp) for fp, _ in entries)
             self.assertEqual(names, ['a.txt', 'b.txt', 'top.txt'])
 
+    def test_msg_struct_has_lprivate(self):
+        # MSG 缺 lPrivate 会让 GetMessageW 越界写堆，随机 access violation
+        with open(DESKTOP_APP, encoding='utf-8') as f:
+            text = f.read()
+        i = text.index('class MSG')
+        self.assertIn('lPrivate', text[i:i + 400])
+
     def test_no_hardcoded_drive_path_in_desktop_app(self):
         with open(DESKTOP_APP, encoding='utf-8') as f:
             text = f.read()
