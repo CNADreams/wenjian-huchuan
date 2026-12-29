@@ -2,11 +2,11 @@
 
 
 a = Analysis(
-    ['../程序/serve.py'],
-    pathex=['../server/python/Lib/site-packages'],
+    ['../server/serve.py'],
+    pathex=['../server'],
     binaries=[],
     datas=[],
-    hiddenimports=['segno'],
+    hiddenimports=['segno', 'ps_common'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

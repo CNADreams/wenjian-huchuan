@@ -1,6 +1,31 @@
+![手机互传 PhoneShare](docs/images/banner.svg)
+
 # 手机互传（PhoneShare）
 
 手机与电脑互传文件的 Windows 小工具：电脑运行一个本地 HTTP 服务，桌面端以纯 Win32 原生窗口操作文件，手机通过浏览器访问，即可浏览、上传、下载文件。可选通过 Cloudflare 临时隧道把本机服务映射为公网 HTTPS 地址。
+
+**功能亮点**
+
+- 局域网直传：手机扫码或打开 `http://phoneshare.local:端口/`（mDNS 发现）即可访问，不必记 IP；大文件分片断点续传，视频支持拖动进度（HTTP Range）。
+- 账号与权限：管理员可建独立账号（浏览/下载/上传/群聊分权）、临时账号与有效期；口令 PBKDF2 哈希存储，桌面端留档经 Windows DPAPI 加密。
+- 完整性校验：文件菜单可查 SHA256，上传完成也返回哈希，方便两端比对。
+- 公网访问（可选）：Cloudflare 临时隧道，开启前强密码检查 + 警告，默认 2 小时自动关闭。
+- 深色模式：网页端跟随系统并可手动切换（跟随/深色/浅色）；桌面端读 Windows 主题，系统设置里可改。
+- PWA：手机浏览器「添加到主屏幕」后全屏打开；Service Worker 只缓存图标等应用壳，不缓存 API 与下载。
+- 剪贴板同步：手机与电脑互发文字（保留最近 20 条）；传输记录可查谁传了什么。
+- 相册增量备份：选照片后按文件名+大小比对，跳过已传的，只传新增。
+- 单文件分享二维码：生成带时效签名的链接，扫码免登录下载单个文件，过期自动失效。
+- 桌面端启动自动检查 GitHub Releases 新版本（可关闭，失败静默）。
+
+**快速开始**：装好 Python 3.12/3.13 后双击根目录 `启动服务.bat`，按网页提示设置管理员密码，再用手机连同一 Wi-Fi 扫码访问。细节见下文「一键启动」。
+
+## 界面截图
+
+> 截图待补充（拍摄清单见 [docs/images/README.md](docs/images/README.md)）。放好真实截图后取消下面各行注释即可。
+>
+> <!-- ![桌面端文件页](docs/images/desktop-files.png) -->
+> <!-- ![分享页二维码](docs/images/desktop-share.png) -->
+> <!-- ![手机网页端](docs/images/phone-web.png) -->
 
 本仓库只包含源代码，不包含任何真实口令、公网地址、设备记录、消息记录、日志或用户文件。
 
@@ -9,6 +34,7 @@
 ```text
 server/
   serve.py                  核心 HTTP 服务（单文件）
+  ps_common.py              文件 SHA256 + mDNS 发现 + 分享签名/剪贴板校验（可选，缺失自动降级）
   public-tunnel.ps1         Cloudflare 临时隧道启动/查询脚本
   public-tunnel-silent.vbs  隧道静默启动包装
   watchdog.ps1              服务与隧道自检脚本
@@ -18,6 +44,8 @@ server/
   清理缓存.py               可再生缓存清理脚本
 desktop/
   launcher.py               Windows 桌面启动器（托盘、通知、复用/拉起服务）
+  creds_store.py            账号口令留档（DPAPI 加密、旧明文自动迁移）
+  ps_desktop_common.py      主题调色板/系统深色检测/版本比较与更新检查（纯函数，可测）
   desktop_app.py            纯 Win32 原生桌面窗口（网页风格侧边栏与卡片界面；文件、分享、通知、群聊、账号、版本更新、后台设置、系统设置；支持多选批量操作、拖拽上传、群聊发图片视频、内置图片查看器连续浏览与右键菜单；文件页采用网页同款磁贴网格（文件夹图标、图片缩略图、彩色扩展名徽标、磁贴右上角「···」入口，工具栏按选中项显示相关动作），路径栏左侧提供「↑ 上一级」返回按钮；后台设置、分享、通知、群聊均为「每行自带操作按钮」的卡片列表，群聊按会话独立配色，分享页内嵌可刷新二维码；内置 app.ico 应用图标（exe/窗口/托盘一致）；磁贴与卡片列表采用内存双缓冲整幅重绘，悬停与移动鼠标不再闪烁，设置与分享页采用 GDI+ 矢量行图标，文件夹与扩展名磁贴为抗锯齿矢量绘制，调用本地服务接口，不依赖浏览器）
   installer.py              安装器
   native_ui.py              安装器使用的原生界面
@@ -30,9 +58,15 @@ requirements.txt
 tools/
   run_server.py             一键启动辅助脚本（创建配置、选端口、启动并打开浏览器）
   diagnose.py               一键检测修复脚本（检查依赖、配置、端口与服务状态）
+  make_sha256sums.py        为发布文件生成 SHA256SUMS 校验文件
+docs/
+  ARCHITECTURE.md           模块边界与拆分路线
+  images/                   README 截图（拍摄清单见其中 README）
+.github/workflows/tests.yml  CI：Windows/Ubuntu × Python 3.12/3.13 跑 unittest
 tests/
   test_serv_integration.py  服务端隔离集成测试（口令升级、账号改名、内容搜索、可选 HTTPS）
   test_desktop_helpers.py   桌面端纯函数与仓库安全约束测试
+  test_improvements.py      DPAPI 留档、mDNS、/api/file_hash 权限与路径穿越测试
 ```
 
 运行自动化测试：`python -m unittest discover -s tests -v`。
@@ -141,6 +175,7 @@ tests/
 1. 请把手机连接到和电脑同一个 Wi-Fi。
 2. 在电脑上查看电脑的局域网 IP：可以在命令提示符运行 `ipconfig` 查看 IPv4 地址，也可以查看 `server\server.log` 中“手机访问”记录里的地址。
 3. 在手机浏览器打开 `http://电脑IP:端口/`，例如 `http://192.168.1.10:8080/`，输入口令码即可上传和下载文件。
+   也可以试 `http://phoneshare.local:端口/`：服务端默认广播 mDNS（可用环境变量 `PS_MDNS=0` 关闭、`PS_MDNS_NAME` 改名）。iOS 与多数电脑浏览器可解析 `.local`；部分 Android 浏览器不支持，解析不了时请用 IP 或扫码。
 4. 手机与电脑互传的文件都放在解压目录下的 **共享文件** 文件夹里。
 
 ## 从源码运行（手动）
@@ -155,9 +190,29 @@ tests/
 
 默认只支持同一局域网访问。如果需要在外网或手机流量下访问，需要自行准备 `cloudflared.exe` 并放到 `server` 目录，然后运行 `server\public-tunnel.ps1` 启动 Cloudflare 临时隧道；该部分不是一键脚本的默认功能。Cloudflare 临时隧道每次重启地址会变化，需要重新获取最新地址。
 
+安全说明：开启隧道等于把文件服务暴露到整个互联网。脚本开启前会警告并检查管理员密码强度（少于 12 位或纯字母/纯数字将拒绝开启，可用 `-Force` 强行），且默认 **2 小时后自动关闭**（`-Hours` 可改时长，watchdog 到期关停）。桌面端在公网开启时标题会显示「⚠ 公网访问已开启」。用完请及时关闭，不要长期挂公网。
+
+## 发布与在线更新
+
+版本号唯一来源是 `desktop/version.py`。发版流程：改版本号 → 提交 → 打同名 tag 并推送（如 `git tag v11.3.0 && git push origin v11.3.0`），GitHub Actions（`.github/workflows/release.yml`）会在 Windows 上自动打包，生成 `PhoneShare-vX.Y.Z-win.zip` 与 `SHA256SUMS` 并创建 Release。
+
+用户端无需去 GitHub 下载：桌面端启动时（或系统设置里点「立即检查」）发现新版会弹窗显示更新日志，确认后在软件内下载更新包、校验 SHA256、退出覆盖并自动重启；校验或下载失败保留旧版。更新包只认本仓库 Release 资产。
+
 ## 打包（可选）
 
 `desktop` 目录下的三个 `.spec` 文件用于 PyInstaller 打包服务、启动器和安装包；打包前请按本机环境调整 spec 中的 `pathex` 路径。
+
+发布前请生成校验文件并随安装包一起发布：
+
+```bat
+python tools\make_sha256sums.py dist\手机互传-安装包.exe --output dist\SHA256SUMS
+```
+
+下载者校验（PowerShell）：`Get-FileHash .\手机互传-安装包.exe -Algorithm SHA256`，与 `SHA256SUMS` 中对应行比对一致再运行。
+
+### 安装包未签名与 SmartScreen
+
+当前安装包未做代码签名，Windows SmartScreen 可能弹出「Windows 已保护你的电脑 / 未知发布者」。确认来源是本仓库 Releases 且 SHA256 校验一致后，点「更多信息 → 仍要运行」即可。若校验不一致，请勿运行并重新下载。
 
 ## 常见问题
 
@@ -173,6 +228,8 @@ tests/
 - 请不要把运行后生成的配置文件、数据文件、日志、备份或共享文件夹提交到公开仓库。
 - 公网访问时请使用强口令，并定期检查设备列表。
 - 给他人使用时请创建独立访问账号并仅分配必要权限，不要外发管理员密码。
+- 桌面端账号口令留档已用 Windows DPAPI 加密（绑定当前 Windows 用户）；换电脑/换账号后旧留档解不开，按「本机未留档」重设即可。
+- 重要文件传输后可用文件菜单「校验完整性（SHA256）」与另一端比对。
 
 ## 团队协作
 
