@@ -126,7 +126,7 @@ class ServerIntegrationTest(unittest.TestCase):
 
     def test_version_header(self):
         _, _, headers = req_json(self.opener, self.url, '/api/setup_status')
-        self.assertTrue(headers.get('Server', '').startswith('PhoneShare/11.2.0'))
+        self.assertTrue(headers.get('Server', '').startswith('PhoneShare/11.2.1'))
 
     def test_new_account_uses_pbkdf2(self):
         code, obj, _ = req_json(self.opener, self.url, '/api/account_add',
@@ -162,6 +162,36 @@ class ServerIntegrationTest(unittest.TestCase):
         self.assertTrue(upgraded['hash'].startswith('pbkdf2$120000$'))
         client2, _ = make_client()
         self.assertEqual(login(client2, self.url, 'legacyuser', 'legacy123'), 303)
+
+    def test_custom_rename_and_password(self):
+        code, obj, _ = req_json(self.opener, self.url, '/api/account_add',
+                                {'name': 'olduser', 'pass': 'start123',
+                                 'perms': ['view'], 'days': 0})
+        self.assertEqual(code, 200)
+        aid = obj['id']
+        code, obj, _ = req_json(self.opener, self.url, '/api/account_set',
+                                {'id': aid, 'name': '自定义成员', 'pass': 'custom456'})
+        self.assertEqual(code, 200)
+        self.assertTrue(obj.get('ok'))
+        with open(os.path.join(self.base, '访问账号.json'), encoding='utf-8') as f:
+            rows = json.load(f)
+        row = next(r for r in rows if r['id'] == aid)
+        self.assertEqual(row['name'], '自定义成员')
+        self.assertTrue(row['hash'].startswith('pbkdf2$'))
+        client, _ = make_client()
+        self.assertEqual(login(client, self.url, '自定义成员', 'custom456'), 303)
+        old_client, _ = make_client()
+        self.assertNotEqual(login(old_client, self.url, 'olduser', 'start123'), 303)
+        code, obj, _ = req_json(self.opener, self.url, '/api/account_add',
+                                {'name': 'otherguy', 'pass': 'other123',
+                                 'perms': ['view'], 'days': 0})
+        self.assertEqual(code, 200)
+        code, obj, _ = req_json(self.opener, self.url, '/api/account_set',
+                                {'id': aid, 'name': 'otherguy'})
+        self.assertEqual(code, 400)
+        code, obj, _ = req_json(self.opener, self.url, '/api/account_set',
+                                {'id': aid, 'name': '含 空格'})
+        self.assertEqual(code, 400)
 
     def test_search_name_and_content_scope(self):
         code, obj, _ = req_json(self.opener, self.url, '/api/search?q=report')

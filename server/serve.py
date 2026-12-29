@@ -554,7 +554,7 @@ MAX_GUEST_UPLOAD = 2 * 1024 ** 3  # 访客单文件上限 2GB
 ZIPDIR = os.path.join(BASE, '_zipcache')
 UPCHUNK_DIR = os.path.join(BASE, '_uploadcache')
 COOKIE = 'psauth'
-VERSION = '11.2.0'
+VERSION = '11.2.1'
 
 # ---- 登录凭证签名（v6.13）----
 # Cookie 里不再放口令本身，放的是「用本机密钥对口令做的签名」。
@@ -6016,10 +6016,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         hit = next((a for a in accounts if a.get('id') == aid), None)
         if not hit:
             return self.send_json({'ok': False, 'error': '账号不存在'}, 404)
+        # 先做全部参数校验，再落盘，避免中途报错留下半更新的内存状态
+        new_name = None
+        if 'name' in qs:
+            new_name = str(qs.get('name') or '').strip()
+            bad = set(' ：:' + chr(9) + chr(10) + chr(13) + '/' + chr(92) + '|<>"' + chr(39))
+            if not (2 <= len(new_name) <= 20) or any(ch in bad for ch in new_name):
+                return self.send_json({'ok': False, 'error': '账号名需 2-20 个字符，不能含空格或特殊符号'}, 400)
+            if any(a.get('name') == new_name and a.get('id') != aid for a in accounts):
+                return self.send_json({'ok': False, 'error': '账号已存在'}, 400)
         if qs.get('pass'):
             pw = str(qs.get('pass')).strip()
             if len(pw) < 6:
                 return self.send_json({'ok': False, 'error': '密码至少 6 位'}, 400)
+        new_days = None
+        if 'days' in qs:
+            new_days = normalize_ttl_days(qs.get('days'))
+            if new_days is None:
+                return self.send_json({'ok': False, 'error': '有效期不合法，可选 3/7/30/365 天或永不过期'}, 400)
+        if new_name is not None:
+            hit['name'] = new_name
+        if qs.get('pass'):
             salt = os.urandom(8).hex()
             hit['salt'] = salt
             hit['hash'] = account_hash(salt, pw)
@@ -6030,13 +6047,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             hit['enabled'] = v not in ('0', 'false', 'no', 'off')
         if 'perms' in qs:
             hit['perms'] = normalize_perms(qs.get('perms'))
-        if 'days' in qs:
-            days = normalize_ttl_days(qs.get('days'))
-            if days is None:
-                return self.send_json({'ok': False, 'error': '有效期不合法，可选 3/7/30/365 天或永不过期'}, 400)
-            hit['expires'] = 0 if days == 0 else int(time.time()) + days * 86400
+        if new_days is not None:
+            hit['expires'] = 0 if new_days == 0 else int(time.time()) + new_days * 86400
         accounts_save(accounts)
         changes = []
+        if new_name is not None:
+            changes.append('修改账号名')
         if qs.get('pass'):
             changes.append('重置密码')
         if 'note' in qs:

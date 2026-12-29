@@ -66,6 +66,13 @@ class DesktopHelpersTest(unittest.TestCase):
         })})()
         self.assertEqual(fn(), os.path.join('D:\\', 'Program Files (x86)', '手机互传'))
 
+    def test_custom_account_entry_present(self):
+        with open(DESKTOP_APP, encoding='utf-8') as f:
+            text = f.read()
+        for needle in ('def account_custom_dialog', 'def admin_account_custom',
+                       "'custom:' + aid", "'自定义'", "'自定义账号'"):
+            self.assertIn(needle, text)
+
     def test_gitignore_blocks_sensitive_and_tls_files(self):
         with open(os.path.join(REPO, '.gitignore'), encoding='utf-8') as f:
             rules = [line.strip() for line in f if line.strip()]

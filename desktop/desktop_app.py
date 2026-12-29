@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""手机互传 原生桌面版 v11.2.0 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
+"""手机互传 原生桌面版 v11.2.1 —— 纯 Win32 主窗口（不依赖浏览器 / WebView2）
 
 复用本地 8080 服务接口，提供与网页端一致的功能视图：
 文件、分享、通知、群聊、设备、版本更新、后台设置。
@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '11.2.0'
+VER = '11.2.1'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -1668,6 +1668,114 @@ def input_box(owner, title, prompt, default='', password=False):
             cid = wparam & 0xFFFF
             if cid == CID_INPUT_OK:
                 result['value'] = get_text(hwnd, CID_INPUT_EDIT)
+                user32.DestroyWindow(hwnd)
+                return 0
+            if cid in (CID_INPUT_CANCEL, 2):
+                result['value'] = None
+                user32.DestroyWindow(hwnd)
+                return 0
+        if message == WM_KEYDOWN and wparam == VK_ESCAPE:
+            result['value'] = None
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_CLOSE:
+            result['value'] = None
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_DESTROY and STATE.get('hwnd'):
+            user32.PostMessageW(STATE['hwnd'], WM_INPUT_DONE, 0, 0)
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    WC.lpfnWndProc = proc
+    user32.RegisterClassExW(ctypes.byref(WC))
+    x = (user32.GetSystemMetrics(0) - W) // 2
+    y = (user32.GetSystemMetrics(1) - hgt) // 2
+    hwnd = user32.CreateWindowExW(0, WC.lpszClassName, title,
+                                  WS_OVERLAPPEDWINDOW, x, y, W, hgt, owner, None, WC.hInstance, None)
+    if owner:
+        user32.EnableWindow(owner, False)
+    user32.ShowWindow(hwnd, SW_SHOW)
+    m = MSG()
+    while True:
+        r = user32.GetMessageW(ctypes.byref(m), None, 0, 0)
+        if r <= 0 or m.message == WM_INPUT_DONE:
+            break
+        user32.TranslateMessage(ctypes.byref(m))
+        user32.DispatchMessageW(ctypes.byref(m))
+    if owner:
+        user32.EnableWindow(owner, True)
+        user32.SetForegroundWindow(owner)
+    return result['value']
+
+
+def account_custom_dialog(owner, title, tip, name_default='', pw_default=''):
+    """自定义账号表单：一次输入账号名与登录密码；取消返回 None。"""
+    result = {'value': None}
+    est_lines = 0
+    for seg in str(tip).split('\n'):
+        width = sum(15 if ord(ch) > 127 else 8 for ch in seg)
+        est_lines += max(1, (width + 372) // 373)
+    tip_h = max(24, est_lines * 22 + 6)
+    W = 480
+    CW = W - 16
+    pad = 18
+    row1_y = 16 + tip_h + 8
+    row2_y = row1_y + 24 + 30 + 14
+    btn_y = row2_y + 24 + 30 + 18
+    client_h = btn_y + 36 + 16
+    hgt = client_h + 42
+    WC = WNDCLASSEXW()
+    WC.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    WC.hInstance = kernel32.GetModuleHandleW(None)
+    WC.hCursor = user32.LoadCursorW(None, wintypes.LPCWSTR(IDC_ARROW))
+    WC.hbrBackground = CARD_BRUSH
+    WC.lpszClassName = 'PhoneShareAccDlg_' + uuid.uuid4().hex[:8]
+
+    @WNDPROC
+    def proc(hwnd, message, wparam, lparam):
+        if message == WM_CREATE:
+            tp = make_ctrl('Static', tip, SS_LEFT, pad, 14, CW - pad * 2, tip_h, hwnd, 0)
+            l1 = make_ctrl('Static', '账号名（2-20 字符，不含空格）', SS_LEFT,
+                           pad, row1_y, CW - pad * 2, 22, hwnd, 0)
+            e1 = make_ctrl('Edit', name_default, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                           pad, row1_y + 24, CW - pad * 2, 30, hwnd, CID_INPUT_EDIT)
+            l2 = make_ctrl('Static', '登录密码（至少 6 位；留空表示不修改密码）', SS_LEFT,
+                           pad, row2_y, CW - pad * 2, 22, hwnd, 0)
+            e2 = make_ctrl('Edit', pw_default,
+                           WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+                           pad, row2_y + 24, CW - pad * 2, 30, hwnd, CID_INPUT_EDIT + 1)
+            bw = 96
+            make_ctrl('Button', '确定', BS_OWNERDRAW | WS_TABSTOP,
+                      CW - pad - bw * 2 - 10, btn_y, bw, 36, hwnd, CID_INPUT_OK)
+            make_ctrl('Button', '取消', BS_OWNERDRAW | WS_TABSTOP,
+                      CW - pad - bw, btn_y, bw, 36, hwnd, CID_INPUT_CANCEL)
+            if FONT:
+                for c in (tp, l1, l2, e1, e2):
+                    user32.SendMessageW(c, WM_SETFONT, FONT, 1)
+            user32.SetFocus(e1)
+            return 0
+        if message == SP_DRAWITEM:
+            try:
+                dis = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
+                if dis.CtlType == ODT_BUTTON:
+                    draw_button(dis)
+            except Exception:
+                pass
+            return 1
+        if message == SP_CTLCOLORSTATIC:
+            gdi32.SetTextColor(wparam, COL_TXT)
+            gdi32.SetBkColor(wparam, COL_CARD)
+            return CARD_BRUSH
+        if message == WM_ERASEBKGND:
+            rc = RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            user32.FillRect(wparam, ctypes.byref(rc), CARD_BRUSH)
+            return 1
+        if message == WM_COMMAND:
+            cid = wparam & 0xFFFF
+            if cid == CID_INPUT_OK:
+                result['value'] = {'name': get_text(hwnd, CID_INPUT_EDIT).strip(),
+                                   'pass': get_text(hwnd, CID_INPUT_EDIT + 1).strip()}
                 user32.DestroyWindow(hwnd)
                 return 0
             if cid in (CID_INPUT_CANCEL, 2):
@@ -4004,6 +4112,7 @@ def load_accounts():
             'actions': [('复制', 'primary', 'copy:' + aid),
                         ('复制密码', 'default', 'copypw:' + aid),
                         ('随机密码', 'primary', 'randpw:' + aid),
+                        ('自定义', 'primary', 'custom:' + aid),
                         ('改密码', 'default', 'pw:' + aid),
                         ('权限', 'default', 'perms:' + aid), ('有效期', 'default', 'ttl:' + aid),
                         ('备注', 'default', 'note:' + aid), ('登录设备', 'default', 'logins:' + aid),
@@ -4053,6 +4162,8 @@ def account_row_action(row, key):
         copy_account_password(aid)
     elif action == 'randpw':
         admin_account_random_pw(aid)
+    elif action == 'custom':
+        admin_account_custom(aid)
     elif action == 'pw':
         admin_account_set_pw(aid)
     elif action == 'ttl':
@@ -4363,32 +4474,76 @@ def admin_row_action(row, key):
         admin_account_del(key.split(':', 1)[1])
 
 
-def admin_account_add():
-    name = input_box(STATE['hwnd'], '新建访问账号', '给这个人起一个登录账号名（2-20 个字符，不能含空格）：')
-    if not name:
+def admin_account_custom(aid=None):
+    """自定义账号与密码：顶部入口新建，账号行入口修改已有账号。
+
+    一次表单填写账号名与密码，成功后同步本机口令留档与卡片显示，不弹成功对话框。
+    """
+    is_edit = bool(aid)
+    acc = None
+    if is_edit:
+        acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+        if not acc:
+            load_admin()
+            return
+    rec = (creds_load().get(aid) or {}) if is_edit else {}
+    name_default = acc.get('name', '') if acc else ''
+    pw_default = rec.get('pass', '') if acc else ''
+    tip = ('为账号「%s」自定义账号名与登录密码。\n'
+           '账号名 2-20 个字符且不含空格；密码留空表示保持原密码，填写则需至少 6 位并立即生效。'
+           % name_default) if is_edit else (
+           '自定义新账号的登录账号名与密码。\n'
+           '账号名 2-20 个字符且不含空格；密码至少 6 位。创建后可在账号行调整权限与有效期。')
+    val = account_custom_dialog(STATE['hwnd'],
+                                '自定义账号与密码' if is_edit else '新建自定义账号',
+                                tip, name_default, pw_default)
+    if val is None:
         return
-    pw = input_box(STATE['hwnd'], '新建访问账号', '为「%s」设置登录密码（至少 6 位）：' % name, '', password=True)
-    if not pw:
+    name, pw = val['name'], val['pass']
+    bad = set(' ：:' + chr(9) + chr(10) + chr(13) + '/' + chr(92) + '|<>"' + chr(39))
+    if not (2 <= len(name) <= 20) or any(ch in bad for ch in name):
+        msgbox('账号名需 2-20 个字符，不能含空格或特殊符号', TITLE, MB_OK | MB_ICONWARNING)
         return
-    note = input_box(STATE['hwnd'], '新建访问账号', '备注（给谁用，可留空）：')
-    if note is None:
+    if is_edit:
+        payload = {'id': aid}
+        final_pw = pw_default
+        if name != acc.get('name', ''):
+            payload['name'] = name
+        if pw:
+            if len(pw) < 6:
+                msgbox('密码至少 6 位', TITLE, MB_OK | MB_ICONWARNING)
+                return
+            payload['pass'] = pw
+            final_pw = pw
+        if len(payload) == 1:
+            return
+        ok, obj, _ = post('/api/account_set', **payload)
+        if not ok or not obj.get('ok'):
+            show_error('自定义账号失败', obj)
+            return
+        if final_pw:
+            creds_remember(aid, name, final_pw)
+        log_status('账号「%s」已更新%s' % (name, '（密码同步更新）' if pw else ''))
+        load_accounts()
         return
-    perms = choose_perms_dialog(STATE['hwnd'])
-    if perms is None:
+    if len(pw) < 6:
+        msgbox('密码至少 6 位', TITLE, MB_OK | MB_ICONWARNING)
         return
-    # 新建默认永不过期；创建后可在账号行的「有效期」里随时改成 3/7/30 天或 1 年。
-    ok, obj, _ = post('/api/account_add', **{'name': name.strip(), 'pass': pw.strip(),
-                                            'note': note.strip(), 'perms': perms, 'days': 0})
+    ok, obj, _ = post('/api/account_add', **{'name': name, 'pass': pw,
+                                            'note': '', 'perms': ['view', 'upload'], 'days': 0})
     if not ok or not obj.get('ok'):
-        show_error('新建访问账号失败', obj)
+        show_error('新建自定义账号失败', obj)
         return
-    creds_remember(obj.get('id', ''), name.strip(), pw.strip())
+    creds_remember(obj.get('id', ''), name, pw)
     url = STATE.get('share_public') or STATE.get('share_lan') or STATE['base']
-    msgbox('访问账号已创建：%s\r\n\r\n把网址 %s、账号名和账号密码一起发给对方；'
-           '对方打开后填写账号名和密码即可进入。\r\n\r\n'
-           '当前权限：%s；有效期：永不过期（可在账号行的「有效期」里改为 3/7/30 天或 1 年）。'
-           % (name.strip(), url, perms_text(perms)), TITLE, MB_OK | MB_ICONINFORMATION)
+    copied = copy_to_clipboard('网址：%s\r\n账号：%s\r\n密码：%s' % (url, name, pw))
+    log_status('自定义账号已创建：%s · 权限：浏览、上传 · 有效期：永不过期%s'
+               % (name, ' · 登录信息已复制' if copied else ''))
     switch_view('devices')
+
+
+def admin_account_add():
+    admin_account_custom()
 
 
 def admin_account_temp():
@@ -5469,7 +5624,7 @@ def create_views(hwnd):
     btn(hwnd, '发图片/视频', CID_C_IMG, 'chat')
 
     # 账号视图：账号与权限 / 登录设备 / 后台操作记录
-    btn(hwnd, '新建账号', CID_D_NEW, 'devices', 'primary')
+    btn(hwnd, '自定义账号', CID_D_NEW, 'devices', 'primary')
     btn(hwnd, '一键临时账号', CID_D_TEMP, 'devices', 'default')
     btn(hwnd, '刷新', CID_D_REFRESH, 'devices', 'default')
     h = label(hwnd, '账号与权限', 'devices', 0)
