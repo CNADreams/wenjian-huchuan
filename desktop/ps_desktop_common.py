@@ -30,6 +30,7 @@ PALETTES = {
         'ACCENT2': _rgb(233, 239, 255), 'DANGER': _rgb(221, 71, 71),
         'DANGER2': _rgb(253, 238, 238), 'DANGER_LINE': _rgb(247, 212, 212),
         'ROW_ALT': _rgb(250, 251, 253),
+        'WARN': _rgb(190, 110, 20), 'WARN2': _rgb(255, 241, 227),
     },
     'dark': {
         'BG': _rgb(14, 17, 22), 'CARD': _rgb(22, 27, 34),
@@ -39,6 +40,7 @@ PALETTES = {
         'ACCENT2': _rgb(28, 39, 64), 'DANGER': _rgb(255, 115, 115),
         'DANGER2': _rgb(54, 31, 33), 'DANGER_LINE': _rgb(92, 48, 52),
         'ROW_ALT': _rgb(25, 31, 39),
+        'WARN': _rgb(255, 183, 102), 'WARN2': _rgb(56, 40, 20),
     },
 }
 

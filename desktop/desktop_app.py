@@ -27,7 +27,10 @@ import urllib.request
 import uuid
 
 APP = '手机互传'
-VER = '11.2.1'
+try:
+    from version import VERSION as VER
+except ImportError:
+    VER = '11.3.0'
 TITLE = '手机互传 · 桌面版'
 
 user32 = ctypes.windll.user32
@@ -797,6 +800,8 @@ COL_DANGER = _PAL['DANGER']
 COL_DANGER2 = _PAL['DANGER2']
 COL_DANGER_LINE = _PAL['DANGER_LINE']
 COL_ROW_ALT = _PAL['ROW_ALT']
+COL_WARN = _PAL.get('WARN', rgb(190, 110, 20))
+COL_WARN2 = _PAL.get('WARN2', rgb(255, 241, 227))
 
 SP_NORMAL = 0
 SP_DRAWITEM = 0x002B
@@ -2274,7 +2279,7 @@ def grid_paint(hwnd):
         if selected:
             fill, border, bw = COL_ACCENT2, COL_ACCENT, 2
         elif i == GRID['hover']:
-            fill, border, bw = rgb(248, 251, 255), rgb(190, 205, 245), 1
+            fill, border, bw = COL_CARD2, COL_ACCENT2, 1
         else:
             fill, border, bw = COL_CARD, COL_LINE, 1
         if g:
@@ -4159,13 +4164,7 @@ def load_accounts():
             'avatar': {'text': (a.get('name', '') or '?')[:1], 'color': chat_color(a.get('name', ''))},
             'actions': [('复制', 'primary', 'copy:' + aid),
                         ('复制密码', 'default', 'copypw:' + aid),
-                        ('随机密码', 'primary', 'randpw:' + aid),
-                        ('自定义', 'primary', 'custom:' + aid),
-                        ('改密码', 'default', 'pw:' + aid),
-                        ('权限', 'default', 'perms:' + aid), ('有效期', 'default', 'ttl:' + aid),
-                        ('备注', 'default', 'note:' + aid), ('登录设备', 'default', 'logins:' + aid),
-                        ('停用' if enabled else '启用', 'default', 'toggle:' + aid),
-                        ('删除', 'danger', 'del:' + aid)],
+                        ('更多 ▾', 'default', 'more:' + aid)],
         })
     cl_set(user32.GetDlgItem(STATE['hwnd'], CID_D_ACC), rows,
            on_action=account_row_action, empty='还没有访问账号，点上方「新建账号」创建')
@@ -4198,8 +4197,31 @@ def load_accounts():
                % (len(accounts), len(logins), len(audits), (' · 当前筛选：' + who) if who else ''))
 
 
+def account_more_menu(aid):
+    """账号卡片「更多」菜单：收纳次级操作，删除红色警示置底。"""
+    acc = next((a for a in STATE.get('accounts', []) if a.get('id') == aid), None)
+    enabled = bool((acc or {}).get('enabled', True))
+    items = [
+        ('随机密码', lambda: account_row_action(None, 'randpw:' + aid), 'normal'),
+        ('自定义账号', lambda: account_row_action(None, 'custom:' + aid), 'normal'),
+        ('改密码', lambda: account_row_action(None, 'pw:' + aid), 'normal'),
+        ('权限', lambda: account_row_action(None, 'perms:' + aid), 'normal'),
+        ('有效期', lambda: account_row_action(None, 'ttl:' + aid), 'normal'),
+        ('备注', lambda: account_row_action(None, 'note:' + aid), 'normal'),
+        ('登录设备', lambda: account_row_action(None, 'logins:' + aid), 'normal'),
+        ('停用账号' if enabled else '启用账号',
+         lambda: account_row_action(None, 'toggle:' + aid), 'normal'),
+        ('', None, 'sep'),
+        ('删除账号', lambda: account_row_action(None, 'del:' + aid), 'danger'),
+    ]
+    open_popup_menu(STATE['hwnd'], items)
+
+
 def account_row_action(row, key):
     action, aid = key.split(':', 1)
+    if action == 'more':
+        account_more_menu(aid)
+        return
     if action == 'logins':
         STATE['account_filter'] = aid
         load_accounts()
@@ -4373,7 +4395,7 @@ def load_system():
                      ('深色', 'primary' if prefs.get('theme') == 'dark' else 'default', 'theme_dark')]},
         {'key': 'update', 'title': '自动检查更新',
          'body': '已开启' if prefs.get('update_check', True) else '已关闭',
-         'desc': '启动时查 GitHub Releases 最新版，有新版才提示；失败静默',
+         'desc': '启动时查 GitHub Releases，有新版弹窗看更新日志，确认后软件内下载更新；失败静默',
          'avatar': icon_av('globe'),
          'actions': [('关闭' if prefs.get('update_check', True) else '开启',
                       'default', 'update_toggle'),
@@ -4575,21 +4597,81 @@ def human_size(n):
 
 
 def check_update_async(manual=False):
-    """后台查 GitHub 最新版；有新版才弹窗，失败静默（手动检查时才反馈）。"""
+    """后台查 GitHub 最新版；有新版弹窗显示更新日志，确认后软件内下载更新。"""
     def work():
         rel = _check_update(VER)
         if rel:
-            if msgbox('发现新版本 v%s（当前 v%s）。\r\n\r\n点「确定」打开下载页。'
-                      % (rel['tag'], VER), '手机互传有新版本',
+            notes = (rel.get('body') or '').strip()[:600]
+            text = '发现新版本 v%s（当前 v%s）。' % (rel['tag'], VER)
+            if notes:
+                text += '\r\n\r\n更新日志：\r\n' + notes
+            text += '\r\n\r\n点「确定」在软件内下载并更新（自动校验、覆盖并重启），点「取消」稍后再说。'
+            if msgbox(text, '手机互传有新版本',
                       MB_OKCANCEL | MB_ICONINFORMATION) == 1:
-                try:
-                    os.startfile(rel['url'])
-                except OSError:
-                    pass
+                run_online_update(rel)
         elif manual:
             msgbox('当前已是最新版本 v%s（或暂时连不上 GitHub）' % VER,
                    TITLE, MB_OK | MB_ICONINFORMATION)
     threading.Thread(target=work, daemon=True).start()
+
+
+def run_online_update(rel):
+    """下载官方更新包→SHA256 校验→解压暂存→生成更新脚本→退出覆盖重启。
+
+    任一步失败都保留旧版并友好提示，绝不安装校验失败的包。
+    """
+    try:
+        from ps_desktop_common import (select_update_asset, download_file,
+                                       parse_sha256sums, verify_package,
+                                       safe_extract, build_update_script)
+    except ImportError:
+        msgbox('更新组件不可用，请到 GitHub Releases 手动下载。', TITLE,
+               MB_OK | MB_ICONWARNING)
+        return
+    pkg, sums = select_update_asset(rel)
+    if not pkg or not sums:
+        msgbox('新版本没有可用的在线更新包，请到 GitHub Releases 手动下载。',
+               TITLE, MB_OK | MB_ICONWARNING)
+        return
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix='phoneshare-update-')
+    zip_path = os.path.join(tmp, pkg['name'])
+    try:
+        def progress(done, total):
+            if total:
+                log_status('正在下载更新 v%s… %d%%'
+                           % (rel['tag'], done * 100 // total))
+        download_file(pkg['url'], zip_path, progress=progress)
+        sums_path = os.path.join(tmp, 'SHA256SUMS')
+        download_file(sums['url'], sums_path)
+        with open(sums_path, encoding='utf-8', errors='replace') as f:
+            expected = parse_sha256sums(f.read(), pkg['name'])
+        if not verify_package(zip_path, expected):
+            msgbox('更新包校验失败，已取消更新，当前版本不受影响。', TITLE,
+                   MB_OK | MB_ICONERROR)
+            return
+        staged = os.path.join(tmp, 'staged')
+        safe_extract(zip_path, staged)
+    except Exception as ex:
+        msgbox('下载更新失败：%s\r\n当前版本不受影响，可稍后重试。' % ex,
+               TITLE, MB_OK | MB_ICONWARNING)
+        return
+    install_dir = (os.path.dirname(sys.executable)
+                   if getattr(sys, 'frozen', False)
+                   else os.path.dirname(os.path.abspath(__file__)))
+    restart = '手机互传.exe'
+    if not os.path.exists(os.path.join(staged, restart)):
+        restart = os.path.basename(sys.executable)
+    script = os.path.join(tmp, 'apply-update.bat')
+    with open(script, 'w', encoding='utf-8') as f:
+        f.write(build_update_script(staged, install_dir, restart,
+                                    pid=os.getpid()))
+    msgbox('更新包已下载并校验通过。点「确定」后软件将退出、完成更新并自动重启。',
+           TITLE, MB_OK | MB_ICONINFORMATION)
+    import subprocess
+    subprocess.Popen(['cmd', '/c', script],
+                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    os._exit(0)
 
 
 def load_admin():
@@ -5231,12 +5313,10 @@ def file_context_menu(hit_idx=None):
 # ---------- 通用卡片列表（每一行自带操作按钮，仿网页端列表样式） ----------
 DT_CALCRECT = 0x0400
 DT_RIGHT = 0x00000002
-CL_PAD = 14
-CL_ROW_GAP = 10
-CL_PAD_Y = 11
+CL_PAD = 16
+CL_ROW_GAP = 12
+CL_PAD_Y = 12
 CL_AV = 42
-COL_WARN = rgb(190, 110, 20)
-COL_WARN2 = rgb(255, 241, 227)
 COL_OK = rgb(24, 140, 80)
 COL_OK2 = rgb(226, 246, 234)
 CL = {}
@@ -5316,19 +5396,12 @@ def cl_layout(hwnd, cw):
         mw = cl_text_w(hdc, meta, FONT_SMALL) if meta else 0
         badge = r.get('badge')
         bw = (cl_text_w(hdc, badge[0], FONT_SMALL) + 20) if badge else 0
-        rc_w = 0
-        if actions:
-            rc_w = aw
-        elif badge:
-            rc_w = bw
-        rc_w = max(rc_w, mw)
+        rc_w = max(aw, bw, mw)
         rc_h = 0
-        if meta:
-            rc_h += 18
+        if meta or badge:
+            rc_h += 22
         if actions:
-            rc_h += (6 if meta else 0) + 28
-        elif badge:
-            rc_h += (6 if meta else 0) + 22
+            rc_h += (8 if rc_h else 0) + 30
         text_w = max(120, right - left - (rc_w + 16 if rc_w else 0))
         title = str(r.get('title') or '')
         body = str(r.get('body') or '')
@@ -5345,19 +5418,20 @@ def cl_layout(hwnd, cw):
                 'act_rects': [], 'badge_rect': None, 'meta_rect': None}
         rx = right - rc_w
         ry = y + CL_PAD_Y
-        if meta:
-            item['meta_rect'] = (rx, ry, right, ry + 18)
-            ry += 24
+        if meta or badge:
+            if badge:
+                item['badge_rect'] = (right - bw, ry, right, ry + 22)
+            if meta:
+                item['meta_rect'] = (rx, ry + 2, right - (bw + 8 if badge else 0), ry + 20)
+            ry += 30
         elif rc_h and rc_h < inner_h:
             ry = y + (h_row - rc_h) // 2
         if actions:
-            ax = rx
+            ax = right - aw
             for text, style, key in actions:
                 w = button_width(text, 22, 54)
-                item['act_rects'].append(((ax, ry, ax + w, ry + 28), key, style, text))
+                item['act_rects'].append(((ax, ry, ax + w, ry + 30), key, style, text))
                 ax += w + 8
-        elif badge:
-            item['badge_rect'] = (rx + rc_w - bw, ry, right, ry + 22)
         items.append(item)
         y += h_row + CL_ROW_GAP
     user32.ReleaseDC(hwnd, hdc)
@@ -5429,10 +5503,10 @@ def cl_paint(hwnd):
         if selected:
             fill, border, bw = COL_ACCENT2, COL_ACCENT, 2
         elif i == st['hover']:
-            fill, border, bw = COL_CARD2, rgb(206, 216, 238), 1
+            fill, border, bw = COL_CARD2, COL_ACCENT2, 1
         else:
             fill, border, bw = COL_CARD, COL_LINE, 1
-        draw_pill(hdc, l, t, r, b, fill, border, 24)
+        draw_pill(hdc, l, t, r, b, fill, border, 18)
         accent = row.get('accent')
         if accent:
             br = gdi32.CreateSolidBrush(accent)
@@ -5467,7 +5541,7 @@ def cl_paint(hwnd):
             ml, mt, mr, mb = it['meta_rect']
             gdi32.SetTextColor(hdc, COL_SUB)
             of = gdi32.SelectObject(hdc, FONT_SMALL)
-            rr = RECT(ml - 60, mt - scroll, mr, mb - scroll)
+            rr = RECT(ml, mt - scroll, mr, mb - scroll)
             user32.DrawTextW(hdc, row.get('meta', ''), -1, ctypes.byref(rr),
                              DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX)
             gdi32.SelectObject(hdc, of)

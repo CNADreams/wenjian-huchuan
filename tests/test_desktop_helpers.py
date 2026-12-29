@@ -70,7 +70,7 @@ class DesktopHelpersTest(unittest.TestCase):
         with open(DESKTOP_APP, encoding='utf-8') as f:
             text = f.read()
         for needle in ('def account_custom_dialog', 'def admin_account_custom',
-                       "'custom:' + aid", "'自定义'", "'自定义账号'"):
+                       "'custom:' + aid", "'自定义账号'"):
             self.assertIn(needle, text)
 
     def test_gitignore_blocks_sensitive_and_tls_files(self):
