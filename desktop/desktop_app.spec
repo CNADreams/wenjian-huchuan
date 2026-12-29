@@ -6,7 +6,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=['creds_store', 'ps_desktop_common'],
+    hiddenimports=['creds_store', 'ps_desktop_common', 'version'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -35,5 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['D:/手机互传/桌面版/app.ico'],
+    icon=['app.ico'],
 )
