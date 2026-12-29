@@ -192,9 +192,15 @@ tests/
 
 安全说明：开启隧道等于把文件服务暴露到整个互联网。脚本开启前会警告并检查管理员密码强度（少于 12 位或纯字母/纯数字将拒绝开启，可用 `-Force` 强行），且默认 **2 小时后自动关闭**（`-Hours` 可改时长，watchdog 到期关停）。桌面端在公网开启时标题会显示「⚠ 公网访问已开启」。用完请及时关闭，不要长期挂公网。
 
+## 发布与在线更新
+
+版本号唯一来源是 `desktop/version.py`。发版流程：改版本号 → 提交 → 打同名 tag 并推送（如 `git tag v11.3.0 && git push origin v11.3.0`），GitHub Actions（`.github/workflows/release.yml`）会在 Windows 上自动打包，生成 `PhoneShare-vX.Y.Z-win.zip` 与 `SHA256SUMS` 并创建 Release。
+
+用户端无需去 GitHub 下载：桌面端启动时（或系统设置里点「立即检查」）发现新版会弹窗显示更新日志，确认后在软件内下载更新包、校验 SHA256、退出覆盖并自动重启；校验或下载失败保留旧版。更新包只认本仓库 Release 资产。
+
 ## 打包（可选）
 
-`desktop` 目录下的三个 `.spec` 文件用于 PyInstaller 打包服务、启动器和安装包；打包前请按本机环境调整 spec 中的 `pathex` 路径。
+发布包为单个 `手机互传.exe`（`desktop/main.py` 按参数区分启动器/桌面/服务，`desktop/手机互传.spec` onefile 打包），zip 内只有这一个文件，解压双击即可；在线更新也只替换这一个文件。
 
 发布前请生成校验文件并随安装包一起发布：
 

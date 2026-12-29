@@ -1,12 +1,15 @@
+# 单 exe 打包：main.py 按参数区分启动器/桌面/服务，onefile 只产出 手机互传.exe
 # -*- mode: python ; coding: utf-8 -*-
 
 
 a = Analysis(
-    ['launcher.py'],
-    pathex=[],
+    ['main.py'],
+    pathex=['.', '../server'],
     binaries=[],
-    datas=[('pstool-service.exe', '.'), ('desktop_app.exe', '.')],
-    hiddenimports=['pystray', 'PIL.Image', 'PIL.ImageDraw'],
+    datas=[],
+    hiddenimports=['launcher', 'desktop_app', 'serve', 'ps_common', 'creds_store',
+                   'ps_desktop_common', 'version', 'native_ui', 'segno',
+                   'pystray', 'PIL.Image', 'PIL.ImageDraw'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

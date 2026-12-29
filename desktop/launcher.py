@@ -18,7 +18,10 @@ import ctypes
 from ctypes import wintypes
 
 APP = '手机互传'
-VER = '11.2.1'
+try:
+    from version import VERSION as VER
+except ImportError:
+    VER = '11.3.0'
 CFG_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 CFG_FILE = os.path.join(CFG_DIR, 'desktop.json')
 SERVICE_EXE = 'pstool-service.exe'
@@ -47,8 +50,13 @@ def save_cfg(c):
 
 
 def spawn_service(service, port, share, env):
-    """统一的服务启动入口：所有拉起都走这里，保证参数/环境一致。"""
-    return subprocess.Popen([service, str(port), share], env=env,
+    """统一的服务启动入口：所有拉起都走这里，保证参数/环境一致。
+
+    service 可以是命令前缀列表（单 exe 模式 [自身, '--service']）
+    或旧版独立服务 exe 路径字符串。
+    """
+    cmd = list(service) if isinstance(service, (list, tuple)) else [service]
+    return subprocess.Popen(cmd + [str(port), share], env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -120,6 +128,9 @@ def free_port(start=8080):
 
 
 def ensure_service():
+    # 单 exe 模式：服务就是自身带 --service 参数，不再拷贝独立服务文件。
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--service']
     dst = os.path.join(CFG_DIR, SERVICE_EXE)
     try:
         os.makedirs(CFG_DIR, exist_ok=True)
@@ -572,7 +583,10 @@ def open_browser(url):
 
 def _native_app_cmd(url):
     """定位原生窗口程序：优先同目录 exe，再取打包内嵌 exe，最后回退源码。"""
-    base = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+    # 单 exe 模式：桌面窗口就是自身带 --desktop 参数。
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--desktop', '--url=' + url]
+    base = os.path.dirname(os.path.abspath(__file__))
     exe = os.path.join(base, DESKTOP_APP_EXE)
     if os.path.isfile(exe):
         return [exe, '--url=' + url]

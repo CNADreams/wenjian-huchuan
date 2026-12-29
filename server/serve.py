@@ -645,7 +645,7 @@ MAX_GUEST_UPLOAD = 2 * 1024 ** 3  # 访客单文件上限 2GB
 ZIPDIR = os.path.join(BASE, '_zipcache')
 UPCHUNK_DIR = os.path.join(BASE, '_uploadcache')
 COOKIE = 'psauth'
-VERSION = '11.3.4'  # 与 desktop/version.py 保持一致
+VERSION = '11.4.0'  # 与 desktop/version.py 保持一致
 
 # ---- 登录凭证签名（v6.13）----
 # Cookie 里不再放口令本身，放的是「用本机密钥对口令做的签名」。
@@ -8340,55 +8340,60 @@ def ensure_tls_cert():
     return None, None
 
 
-if __name__ == '__main__':
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(('192.168.1.1', 80))
-        ip_local = s.getsockname()[0]
-        s.close()
-    except OSError:
-        ip_local = '127.0.0.1'
-    GUEST_DIR = load_guest_dir()
-    try:
-        os.makedirs(os.path.join(ROOT, GUEST_DIR), exist_ok=True)
-    except OSError:
-        pass
-    tok, mf, ls = load_auth()
-    FAILS.purge()
-    if not os.path.isfile(DEV_FILE):
-        dev_save({'strict': False, 'devs': {}})
-    sweep_zipcache(0)
-    sweep_uploadcache(86400)
-    sweep_thumbs()
-    sweep_deleted()
-    sync_public_addr()
-    # 可选 mDNS 局域网发现：手机可用 http://phoneshare.local:端口 访问；
-    # PS_MDNS=0 关闭。广播失败（端口占用等）静默跳过，不影响主服务。
-    if (os.environ.get('PS_MDNS') or '1').strip() != '0':
+
+def main():
         try:
-            _start_mdns(ip_local, (os.environ.get('PS_MDNS_NAME') or 'phoneshare').strip())
-        except Exception:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(('192.168.1.1', 80))
+            ip_local = s.getsockname()[0]
+            s.close()
+        except OSError:
+            ip_local = '127.0.0.1'
+        GUEST_DIR = load_guest_dir()
+        try:
+            os.makedirs(os.path.join(ROOT, GUEST_DIR), exist_ok=True)
+        except OSError:
             pass
-    # 可选 HTTPS：设置 PS_TLS=1 或命令行带 --https 时启用，默认保持明文 HTTP。
-    use_tls = ('--https' in sys.argv) or (os.environ.get('PS_TLS') or '').strip() == '1'
-    cert_file = key_file = None
-    if use_tls:
-        cert_file, key_file = ensure_tls_cert()
-        if not cert_file:
-            log('  !! 已请求 HTTPS 但证书不可用，继续以明文 HTTP 启动')
-            use_tls = False
-    with Server(('0.0.0.0', PORT), Handler) as httpd:
-        raw_sock = httpd.socket
-        if use_tls:
+        tok, mf, ls = load_auth()
+        FAILS.purge()
+        if not os.path.isfile(DEV_FILE):
+            dev_save({'strict': False, 'devs': {}})
+        sweep_zipcache(0)
+        sweep_uploadcache(86400)
+        sweep_thumbs()
+        sweep_deleted()
+        sync_public_addr()
+        # 可选 mDNS 局域网发现：手机可用 http://phoneshare.local:端口 访问；
+        # PS_MDNS=0 关闭。广播失败（端口占用等）静默跳过，不影响主服务。
+        if (os.environ.get('PS_MDNS') or '1').strip() != '0':
             try:
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
-                httpd.socket = ctx.wrap_socket(raw_sock, server_side=True)
-            except Exception as e:
-                httpd.socket = raw_sock
-                log('  !! TLS 包裹失败（%s），回退明文 HTTP' % e)
+                _start_mdns(ip_local, (os.environ.get('PS_MDNS_NAME') or 'phoneshare').strip())
+            except Exception:
+                pass
+        # 可选 HTTPS：设置 PS_TLS=1 或命令行带 --https 时启用，默认保持明文 HTTP。
+        use_tls = ('--https' in sys.argv) or (os.environ.get('PS_TLS') or '').strip() == '1'
+        cert_file = key_file = None
+        if use_tls:
+            cert_file, key_file = ensure_tls_cert()
+            if not cert_file:
+                log('  !! 已请求 HTTPS 但证书不可用，继续以明文 HTTP 启动')
                 use_tls = False
-        scheme = 'https' if use_tls else 'http'
-        log('服务启动 v%s  监听 0.0.0.0:%d  目录 %s  回收站 %s  缩略图 %s  口令 %s  失败策略 %d 次/%d 秒  手机访问 %s://%s:%d'
-            % (VERSION, PORT, ROOT, DELDIR, '可用' if HAS_PIL else '不可用', '已启用' if tok else '未设置', mf, ls, scheme, ip_local, PORT))
-        httpd.serve_forever()
+        with Server(('0.0.0.0', PORT), Handler) as httpd:
+            raw_sock = httpd.socket
+            if use_tls:
+                try:
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+                    httpd.socket = ctx.wrap_socket(raw_sock, server_side=True)
+                except Exception as e:
+                    httpd.socket = raw_sock
+                    log('  !! TLS 包裹失败（%s），回退明文 HTTP' % e)
+                    use_tls = False
+            scheme = 'https' if use_tls else 'http'
+            log('服务启动 v%s  监听 0.0.0.0:%d  目录 %s  回收站 %s  缩略图 %s  口令 %s  失败策略 %d 次/%d 秒  手机访问 %s://%s:%d'
+                % (VERSION, PORT, ROOT, DELDIR, '可用' if HAS_PIL else '不可用', '已启用' if tok else '未设置', mf, ls, scheme, ip_local, PORT))
+            httpd.serve_forever()
+
+
+if __name__ == '__main__':
+    main()
