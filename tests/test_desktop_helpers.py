@@ -80,6 +80,21 @@ class DesktopHelpersTest(unittest.TestCase):
                        "'custom:' + aid", "'自定义账号'"):
             self.assertIn(needle, text)
 
+    def test_more_menu_all_actions_reachable_and_no_stale_input_done(self):
+        with open(DESKTOP_APP, encoding='utf-8') as f:
+            text = f.read()
+        # 更多菜单 9 项的 action key 必须都能在 account_row_action 分发到
+        menu = text[text.index('def account_more_menu'):text.index('def account_row_action')]
+        dispatch = text[text.index('def account_row_action'):text.index('def load_devices')]
+        for key in ('randpw', 'custom', 'pw', 'perms', 'ttl', 'note',
+                    'logins', 'toggle', 'del'):
+            self.assertIn("'%s:' + aid" % key, menu)
+            self.assertIn("action == '%s'" % key, dispatch)
+        # 菜单销毁不得投递 WM_INPUT_DONE，否则回调打开的模态对话框
+        # 会误吞残留消息立刻退出（点「自定义账号」没反应）
+        proc = text[text.index('def menu_proc'):text.index('def open_popup_menu')]
+        self.assertNotIn('PostMessageW', proc)
+
     def test_gitignore_blocks_sensitive_and_tls_files(self):
         with open(os.path.join(REPO, '.gitignore'), encoding='utf-8') as f:
             rules = [line.strip() for line in f if line.strip()]

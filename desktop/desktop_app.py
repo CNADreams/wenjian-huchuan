@@ -5202,8 +5202,9 @@ def menu_proc(hwnd, message, wparam, lparam):
         return 0
     if message == WM_DESTROY:
         user32.ReleaseCapture()
-        if STATE.get('hwnd'):
-            user32.PostMessageW(STATE['hwnd'], WM_INPUT_DONE, 0, 0)
+        # 不要投递 WM_INPUT_DONE：菜单回调紧接着打开的模态对话框
+        # （自定义账号/改密码/备注等）会把这条残留消息误当成
+        # 「对话框已结束」立刻退出，表现为点菜单没反应。
         return 0
     return user32.DefWindowProcW(hwnd, message, wparam, lparam)
 
