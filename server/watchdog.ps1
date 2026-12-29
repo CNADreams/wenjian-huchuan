@@ -72,6 +72,22 @@ if (-not $healthy) {
 }
 
 # ==================== 2) 公网隧道（启用时） ====================
+# 自动关闭：到期文件存在且已过时刻 -> 关隧道并撤销启用标记，不再拉起。
+$expiryFile = Join-Path $prog '公网访问到期.txt'
+if ((Test-Path $marker) -and (Test-Path $expiryFile)) {
+    try {
+        $exp = [datetime]::Parse((Get-Content $expiryFile -Raw -Encoding UTF8).Trim())
+        if ((Get-Date) -ge $exp) {
+            W ('公网访问已到期（' + $exp.ToString('yyyy-MM-dd HH:mm:ss') + '），自动关闭隧道')
+            $ps1stop = Join-Path $prog 'public-tunnel.ps1'
+            if (Test-Path $ps1stop) {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File $ps1stop -Stop -Silent | Out-Null
+            }
+            Remove-Item $marker -Force -ErrorAction SilentlyContinue
+            Remove-Item $expiryFile -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
+}
 if (Test-Path $marker) {
     $cf = @(Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -like "*127.0.0.1:$port*" })

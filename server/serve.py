@@ -236,6 +236,75 @@ import queue
 import ssl
 from http.server import BaseHTTPRequestHandler
 
+try:
+    from ps_common import (file_sha256 as _file_sha256, start_mdns as _start_mdns,
+                           make_share_token as _make_share_token,
+                           parse_share_token as _parse_share_token,
+                           normalize_share_hours as _normalize_share_hours,
+                           validate_clipboard_text as _validate_clipboard_text,
+                           CLIPBOARD_HISTORY as _CLIPBOARD_HISTORY)
+except ImportError:  # serve.py 单独部署时降级：哈希内联实现，mDNS 不广播
+    def _file_sha256(path, chunk_size=1024 * 1024):
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _start_mdns(ip, hostname='phoneshare'):
+        return None
+
+    # 分享签名/剪贴板校验的内联降级实现（与 ps_common 保持一致）
+    _CLIPBOARD_HISTORY = 20
+
+    def _b64u(raw):
+        return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+    def _make_share_token(key, rel_path, expires_at):
+        payload = json.dumps({'p': str(rel_path), 'exp': int(expires_at)},
+                             ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        body = _b64u(payload)
+        return body + '.' + hmac.new(key, body.encode('ascii'), hashlib.sha256).hexdigest()
+
+    def _parse_share_token(key, token, now=None):
+        try:
+            body, mac = str(token or '').rsplit('.', 1)
+            expect = hmac.new(key, body.encode('ascii'), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(mac, expect):
+                return None
+            data = json.loads(base64.urlsafe_b64decode(
+                body + '=' * (-len(body) % 4)).decode('utf-8'))
+            if int(data.get('exp') or 0) <= int(now if now is not None else time.time()):
+                return None
+            rel = str(data.get('p') or '')
+            if not rel or rel.startswith('/') or '..' in rel.replace('\\', '/').split('/'):
+                return None
+            return rel
+        except Exception:
+            return None
+
+    def _normalize_share_hours(value, default=24):
+        if value is None or value == '':
+            return default
+        try:
+            hours = int(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        return hours if 1 <= hours <= 24 * 30 else None
+
+    def _validate_clipboard_text(text):
+        if not isinstance(text, str):
+            return False, '剪贴板内容必须是文字'
+        text = text.strip('\x00')
+        if not text.strip():
+            return False, '剪贴板内容为空'
+        if len(text) > 20000:
+            return False, '剪贴板内容太长，最多 20000 字'
+        return True, text
+
 
 def _b64u_decode_text(s):
     """解码前端生成的 URL-safe Base64；用于无查询串下载链接。"""
@@ -502,6 +571,28 @@ def login_add(name, ok, ip='', devid='', ua='', account_id='', detail=''):
            'browser': info.get('browser', ''), 'account_id': str(account_id or ''),
            'detail': str(detail or '')[:200]}
     _record_save(LOGIN_FILE, _record_load(LOGIN_FILE) + [row], 1200)
+
+
+CLIPBOARD_FILE = os.path.join(BASE, '剪贴板.json')
+TRANSFER_FILE = os.path.join(BASE, '传输记录.json')
+
+
+def clipboard_add(text, actor='管理员'):
+    row = {'t': int(time.time()), 'text': text, 'actor': str(actor or '管理员')[:80]}
+    _record_save(CLIPBOARD_FILE, _record_load(CLIPBOARD_FILE) + [row],
+                 _CLIPBOARD_HISTORY)
+    return row
+
+
+def transfer_add(kind, rel, size, actor='管理员'):
+    """传输历史：上传/下载各记一条（账号、文件、大小、时间），保留最近 500 条。"""
+    try:
+        row = {'t': int(time.time()), 'kind': kind, 'path': str(rel)[:500],
+               'name': os.path.basename(str(rel)), 'size': int(size or 0),
+               'actor': str(actor or '管理员')[:80]}
+        _record_save(TRANSFER_FILE, _record_load(TRANSFER_FILE) + [row], 500)
+    except Exception:
+        pass
 
 
 def set_admin_password(pw):
@@ -1912,12 +2003,108 @@ function claimCode(){
 </script></body></html>
 """
 
+# ---------- PWA（添加到主屏幕）与品牌图标 ----------
+# 图标用标准库现生成 PNG（蓝底 + 白色双向箭头），不依赖 Pillow/外部文件。
+_icon_cache = {}
+
+
+def _png_bytes(size):
+    import struct as _st
+    import zlib as _zl
+    bg = (53, 104, 240)
+    fg = (255, 255, 255)
+    rows = []
+    for y in range(size):
+        row = bytearray()
+        v = y / size
+        for x in range(size):
+            u = x / size
+            # 上箭头（左半）与下箭头（右半）的粗略形状
+            up = (0.30 < u < 0.46 and 0.30 < v < 0.72) or \
+                 (0.20 < u < 0.56 and 0.18 < v < 0.34 and abs(u - 0.38) < (v - 0.14))
+            down = (0.54 < u < 0.70 and 0.28 < v < 0.70) or \
+                   (0.44 < u < 0.80 and 0.66 < v < 0.82 and abs(u - 0.62) < (0.86 - v))
+            row += bytes(fg if (up or down) else bg)
+        rows.append(b'\x00' + bytes(row))
+    raw = b''.join(rows)
+
+    def chunk(tag, data):
+        c = _st.pack('>I', len(data)) + tag + data
+        return c + _st.pack('>I', _zl.crc32(tag + data) & 0xffffffff)
+
+    ihdr = _st.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr)
+            + chunk(b'IDAT', _zl.compress(raw, 6)) + chunk(b'IEND', b''))
+
+
+def app_icon_png(size):
+    if size not in _icon_cache:
+        _icon_cache[size] = _png_bytes(size)
+    return _icon_cache[size]
+
+
+PWA_MANIFEST = json.dumps({
+    'name': '手机互传', 'short_name': '手机互传',
+    'description': '手机与电脑互传文件',
+    'start_url': '/', 'scope': '/', 'display': 'standalone',
+    'background_color': '#f3f5f9', 'theme_color': '#3568f0',
+    'icons': [
+        {'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png',
+         'purpose': 'any maskable'},
+        {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png',
+         'purpose': 'any maskable'},
+    ],
+}, ensure_ascii=False)
+
+# Service worker：只缓存应用壳（图标/manifest），绝不缓存 API 与文件下载，
+# 页面本身走网络优先，断网时给出提示而不是旧数据。
+PWA_SW = """
+var CACHE='phoneshare-shell-v1';
+var SHELL=['/manifest.webmanifest','/icon-192.png','/icon-512.png'];
+self.addEventListener('install',function(e){
+  e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(SHELL)}));
+  self.skipWaiting();
+});
+self.addEventListener('activate',function(e){
+  e.waitUntil(caches.keys().then(function(ks){
+    return Promise.all(ks.map(function(k){if(k!==CACHE)return caches.delete(k)}));
+  }));
+  self.clients.claim();
+});
+self.addEventListener('fetch',function(e){
+  var u=new URL(e.request.url);
+  if(e.request.method!=='GET')return;
+  if(u.pathname.indexOf('/api/')===0||u.pathname==='/file'||u.pathname==='/zip'
+     ||u.pathname.indexOf('/dl')===0||u.pathname.indexOf('/s/')===0
+     ||u.pathname==='/thumb')return;  // API/下载永不缓存
+  if(SHELL.indexOf(u.pathname)>=0){
+    e.respondWith(caches.match(e.request).then(function(r){return r||fetch(e.request)}));
+    return;
+  }
+  e.respondWith(fetch(e.request).catch(function(){
+    return new Response('网络已断开，恢复后刷新即可',
+      {headers:{'Content-Type':'text/plain; charset=utf-8'}});
+  }));
+});
+"""
+
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>手机 &lt;-&gt; 电脑 文件</title>
+<meta name="theme-color" content="#3568f0">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="手机互传">
+<title>手机互传 · 手机 &lt;-&gt; 电脑 文件</title>
+<script>
+(function(){try{var t=localStorage.getItem('ps-theme');
+if(t==='dark'||t==='light')document.documentElement.dataset.theme=t;}catch(e){}
+if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(function(){})}})();
+</script>
 {{FPJS}}
 <style>
 :root{
@@ -1932,6 +2119,23 @@ PAGE = r"""<!DOCTYPE html>
 --txt:#e6ebf3;--sub:#93a0b4;--accent:#7aa2ff;--accent2:#1c2740;--accentfill:#3d6be0;
 --danger:#ff7373;--danger2:#361f21;--shadow:0 1px 2px rgba(0,0,0,.5);}
 }
+:root[data-theme="dark"]{--bg:#0e1116;--card:#161b22;--card2:#1d232c;--line:#2a323d;
+--txt:#e6ebf3;--sub:#93a0b4;--accent:#7aa2ff;--accent2:#1c2740;--accentfill:#3d6be0;
+--danger:#ff7373;--danger2:#361f21;--shadow:0 1px 2px rgba(0,0,0,.5);color-scheme:dark}
+:root[data-theme="light"]{--bg:#f3f5f9;--card:#fff;--card2:#f6f8fb;--line:#e4e8f0;
+--txt:#141922;--sub:#79839a;--accent:#3568f0;--accent2:#e9efff;--accentfill:#3568f0;
+--danger:#dd4747;--danger2:#fdeeee;color-scheme:light}
+.upprog{height:5px;border-radius:3px;background:var(--card2);margin-top:5px;overflow:hidden}
+.upprog i{display:block;height:100%;width:0;background:var(--accentfill);border-radius:3px;transition:width .25s}
+.empty .ebtns{margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.empty .ebtns button{border:1px solid var(--line);background:var(--card);color:var(--txt);
+border-radius:10px;padding:9px 16px;font-size:13.5px;cursor:pointer}
+.empty .ebtns button.pri{background:var(--accentfill);border-color:var(--accentfill);color:#fff}
+.clipitem{border-top:1px solid var(--line);padding:10px 0;font-size:13.5px}
+.clipitem .ct{white-space:pre-wrap;word-break:break-all}
+.clipitem .cm{color:var(--sub);font-size:12px;margin-top:4px;display:flex;gap:8px;align-items:center}
+.clipitem .cm button{border:1px solid var(--line);background:var(--card);color:var(--txt);
+border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:var(--bg);color:var(--txt);
 font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
@@ -2291,6 +2495,9 @@ padding:4px 9px;font-size:11.5px;cursor:pointer;flex:none;white-space:nowrap}
   <button class="nav" id="navmsg" onclick="goNotice()">通知</button>
   <button class="nav" id="navchat" onclick="goChat()">群聊</button>
   <button class="nav" id="navdev" onclick="goDevices()">设备</button>
+  <button class="nav" id="navclip" onclick="goTools('clip')">剪贴板同步</button>
+  <button class="nav" id="navhist" onclick="goTools('hist')">传输记录</button>
+  <button class="nav" id="navtheme" onclick="cycleTheme()">外观：跟随系统</button>
   <button class="nav minor" id="navabout" onclick="goAbout()">版本更新</button>
   <div class="dfoot" id="drawerfoot"></div>
 </aside>
@@ -2416,6 +2623,21 @@ padding:4px 9px;font-size:11.5px;cursor:pointer;flex:none;white-space:nowrap}
       · 对方首次访问会显示「等待管理员授权」,到「设备」页点允许即可。<br>
       · 用完在「设备」页移除对方设备,就能收回访问权。
     </div>
+  </div>
+</section>
+<section id="toolpage">
+  <div class="sharecard" id="clipcard">
+    <h3>剪贴板同步</h3>
+    <div class="sub">在一台设备粘贴文字，另一台打开这里就能复制。最多保留最近 20 条，单条最多 20000 字。</div>
+    <div class="setrow"><input id="clip-in" type="text" placeholder="输入或粘贴要同步的文字" autocomplete="off" onkeydown="if(event.key==='Enter')clipSend()"><button onclick="clipSend()">发送到剪贴板</button></div>
+    <div class="setrow"><button onclick="clipPasteSend()">读取本机剪贴板并发送</button><button onclick="loadClip()">刷新</button></div>
+    <div id="clip-list"></div>
+  </div>
+  <div class="sharecard" id="histcard">
+    <h3>传输记录</h3>
+    <div class="sub">最近的上传与下载（账号、文件、大小、时间），仅管理员可见。</div>
+    <div class="setrow"><button onclick="loadHist()">刷新记录</button></div>
+    <div id="hist-list"></div>
   </div>
 </section>
 <section id="aboutpage">
@@ -2696,6 +2918,7 @@ padding:4px 9px;font-size:11.5px;cursor:pointer;flex:none;white-space:nowrap}
 <input type="file" id="file" multiple style="display:none" onchange="doUpload(this.files)">
 <input type="file" id="dir" webkitdirectory directory multiple style="display:none" onchange="doUploadTree(this.files)">
 <input type="file" id="cam" accept="image/*" capture="environment" style="display:none" onchange="doUpload(this.files)">
+<input type="file" id="album" accept="image/*,video/*" multiple style="display:none" onchange="doAlbumBackup(this.files);this.value=''">
 
 <script>
 var cur = '';
@@ -2985,7 +3208,10 @@ function renderList(list, tip){
   $('grid').innerHTML='';
   if(!viewList.length){
     $('grid').innerHTML='<div class="empty" style="grid-column:1/-1">'
-      + (tip||'这个目录是空的<br>点上面「＋ 上传」放点东西进来') + '</div>';
+      + (tip||'这个目录还是空的<br>把手机里的照片、文件传进来，或新建一个文件夹整理一下')
+      + '<div class="ebtns"><button class="pri" onclick="pickMenu()">＋ 上传文件</button>'
+      + '<button onclick="mkdir()">新建文件夹</button>'
+      + '<button onclick="load(cur)">刷新</button></div></div>';
   } else {
     appendMore();
   }
@@ -3140,6 +3366,15 @@ function sheet(e){
   s.firstChild.style.color='#8a9099'; s.firstChild.style.fontSize='14px';
   if(e.type==='file') add('预览',function(){ preview(e) });
   if(e.type==='file') addLink('下载', downloadUrl(e.path));
+  if(e.type==='file') add('分享二维码（扫码免登录下载）',function(){ shareQr(e) });
+  if(e.type==='file') add('校验完整性（SHA256）',function(){
+    toast('正在计算校验值…', 30000);
+    fetch(u('/api/file_hash?path='+q(e.path))).then(function(r){ return r.json() })
+    .then(function(d){
+      if(d && d.ok) prompt('SHA256（'+d.size_h+'）复制后可与另一端比对：', d.sha256);
+      else toast('校验失败：'+((d&&d.error)||'未知错误'));
+    }).catch(function(){ toast('校验失败：网络错误') });
+  });
   if(e.type==='dir') add('打开',function(){ load(e.path) });
   if(lastKw) add('打开所在文件夹',function(){ var d=e.path.split('/'); d.pop(); load(d.join('/')) });
   if(ROLE === 'guest'){
@@ -3260,7 +3495,7 @@ function upRow(t){
   var row=document.createElement('div');
   row.className='upitem'; row.id='upt'+t.id;
   row.innerHTML='<div class="t"><div class="upname">'+esc(t.name)+'</div>'
-    +'<div class="upstate">等待中</div></div>'
+    +'<div class="upstate">等待中</div><div class="upprog"><i></i></div></div>'
     +'<button class="upx" aria-label="取消">✕</button>';
   row.querySelector('.upx').onclick=function(){ upCancel(t) };
   return row;
@@ -3271,6 +3506,13 @@ function upSet(t, text, cls){
   if(!r) return;
   r.className='upitem'+(cls?(' '+cls):'');
   r.querySelector('.upstate').textContent=text;
+  var bar=r.querySelector('.upprog i');
+  if(bar) bar.style.width=(t.size?Math.min(100,(t.off||0)/t.size*100):0).toFixed(1)+'%';
+}
+function upEta(t, sp){
+  if(!sp || sp<=0 || !t.size) return '';
+  var left=fmtLeft((t.size-(t.off||0))/sp);
+  return left ? (' · '+left) : '';
 }
 
 function upOverall(){
@@ -3412,7 +3654,7 @@ function upSmall(t, cb){
       t.off=ev.loaded;
       var dt=(Date.now()-lastT)/1000, sp=0;
       if(dt>0.6){ sp=(ev.loaded-lastB)/dt; lastT=Date.now(); lastB=ev.loaded }
-      upSet(t,'上传中 '+Math.round(ev.loaded/ev.total*100)+'%'+(sp>0?(' · '+fmtSpeed(sp)):''),'');
+      upSet(t,'上传中 '+Math.round(ev.loaded/ev.total*100)+'%'+(sp>0?(' · '+fmtSpeed(sp)+upEta(t,sp)):''),'');
       upOverall();
     };
     x.onload=function(){
@@ -3442,7 +3684,7 @@ function upBig(t, cb){
   function view(){
     var sec=Math.max(0.2,(Date.now()-startedAt)/1000);
     var moved=(t.off||0)-startedOff, sp=moved>0? moved/sec : 0;
-    upSet(t,'分片 '+Math.round((t.off||0)/(f.size||1)*100)+'%'+(sp>0?(' · '+fmtSpeed(sp)):''),'');
+    upSet(t,'分片 '+Math.round((t.off||0)/(f.size||1)*100)+'%'+(sp>0?(' · '+fmtSpeed(sp)+upEta(t,sp)):''),'');
     upOverall();
   }
 
@@ -3574,6 +3816,7 @@ function pickMenu(){
   add('选择文件（可多选）','',function(){ $('file').click() });
   add('拍照上传','',function(){ $('cam').click() });
   add('上传文件夹','',function(){ $('dir').click() });
+  add('相册增量备份（跳过已传）','',function(){ $('album').click() });
   s.style.display='block'; $('mask').style.display='block';
 }
 
@@ -3671,6 +3914,151 @@ function setNav(v){
   var nc=$('navchat'); if(nc) nc.classList.toggle('on', v==='chat');
   $('navabout').classList.toggle('on', v==='about');
 }
+
+function cycleTheme(){
+  var cur='system';
+  try{ cur=localStorage.getItem('ps-theme')||'system' }catch(e){}
+  var next=cur==='system'?'dark':(cur==='dark'?'light':'system');
+  try{
+    if(next==='system'){ localStorage.removeItem('ps-theme');
+      document.documentElement.removeAttribute('data-theme'); }
+    else{ localStorage.setItem('ps-theme',next);
+      document.documentElement.dataset.theme=next; }
+  }catch(e){}
+  themeLabel(); toast('外观：'+themeName(next));
+}
+function themeName(t){ return t==='dark'?'深色':(t==='light'?'浅色':'跟随系统') }
+function themeLabel(){
+  var t='system'; try{ t=localStorage.getItem('ps-theme')||'system' }catch(e){}
+  var el=$('navtheme'); if(el) el.textContent='外观：'+themeName(t);
+}
+function goTools(which){
+  closeDrawer(); homeUsageShow(false);
+  if(view === 'files') crumbCache = $('crumb').innerHTML;
+  $('crumb').innerHTML = '<span class="dtitle2">'+(which==='hist'?'传输记录':'剪贴板同步')+'</span>';
+  $('grid').style.display='none'; $('info').style.display='none';
+  $('devpage').classList.remove('on'); document.body.classList.remove('ondev');
+  $('aboutpage').classList.remove('on'); $('secpage').classList.remove('on');
+  $('msgpage').classList.remove('on'); $('chatpage').classList.remove('on');
+  $('sharepage').classList.remove('on');
+  $('toolpage').classList.add('on');
+  $('clipcard').style.display = which==='hist' ? 'none' : '';
+  $('histcard').style.display = which==='hist' ? '' : 'none';
+  if(which==='hist') loadHist(); else loadClip();
+}
+function fmtTime(t){
+  var d=new Date(t*1000);
+  function p(n){ return (n<10?'0':'')+n }
+  return (d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
+}
+function loadClip(){
+  fetch(u('/api/clipboard?quiet=1')).then(function(r){ return r.json() }).then(function(d){
+    var box=$('clip-list');
+    if(!d || !d.ok){ box.innerHTML='<div class="note">'+esc((d&&d.error)||'读取失败')+'</div>'; return }
+    if(!d.items.length){ box.innerHTML='<div class="note">还没有同步过文字，在上面粘贴一条试试。</div>'; return }
+    box.innerHTML='';
+    d.items.forEach(function(it){
+      var div=document.createElement('div'); div.className='clipitem';
+      div.innerHTML='<div class="ct"></div><div class="cm"><span></span><button>复制</button></div>';
+      div.querySelector('.ct').textContent=it.text;
+      div.querySelector('.cm span').textContent=fmtTime(it.t)+' · '+it.actor;
+      div.querySelector('button').onclick=function(){
+        if(navigator.clipboard && navigator.clipboard.writeText){
+          navigator.clipboard.writeText(it.text).then(function(){ toast('已复制') },
+            function(){ toast('复制失败，请长按文字手动复制') });
+        } else toast('请长按文字手动复制');
+      };
+      box.appendChild(div);
+    });
+  }).catch(function(){ toast('网络错误') });
+}
+function clipSend(){
+  var v=$('clip-in').value;
+  if(!v.trim()){ toast('先输入或粘贴文字'); return }
+  postJson('/api/clipboard', {text:v}, function(d){
+    if(d && d.ok){ $('clip-in').value=''; toast('已同步'); loadClip(); }
+    else toast((d&&d.error)||'发送失败');
+  });
+}
+function clipPasteSend(){
+  if(!navigator.clipboard || !navigator.clipboard.readText){
+    toast('此浏览器不允许读取剪贴板，请手动粘贴到输入框'); return;
+  }
+  navigator.clipboard.readText().then(function(v){
+    $('clip-in').value=v; clipSend();
+  }, function(){ toast('读取剪贴板被拒绝，请手动粘贴') });
+}
+function loadHist(){
+  fetch(u('/api/transfer_history?quiet=1&limit=100')).then(function(r){ return r.json() })
+  .then(function(d){
+    var box=$('hist-list');
+    if(!d || !d.ok){ box.innerHTML='<div class="note">'+esc((d&&d.error)||'读取失败')+'</div>'; return }
+    if(!d.items.length){ box.innerHTML='<div class="note">还没有传输记录，传个文件就会出现在这里。</div>'; return }
+    box.innerHTML='';
+    d.items.forEach(function(it){
+      var div=document.createElement('div'); div.className='clipitem';
+      div.innerHTML='<div class="ct"></div><div class="cm"><span></span></div>';
+      div.querySelector('.ct').textContent=(it.kind==='upload'?'⬆ 上传 ':'⬇ 下载 ')+it.path;
+      div.querySelector('.cm span').textContent=fmtTime(it.t)+' · '+it.actor+' · '+fmtSize(it.size);
+      box.appendChild(div);
+    });
+  }).catch(function(){ toast('网络错误') });
+}
+function fmtSize(n){
+  if(n>=1073741824) return (n/1073741824).toFixed(2)+' GB';
+  if(n>=1048576) return (n/1048576).toFixed(1)+' MB';
+  if(n>=1024) return (n/1024).toFixed(0)+' KB';
+  return n+' B';
+}
+function shareQr(e){
+  var hours=prompt('分享链接有效几小时？（1-720，扫码免登录下载这个文件）','24');
+  if(hours===null) return;
+  postJson('/api/share_link', {path:e.path, hours:hours}, function(d){
+    if(!d || !d.ok){ toast((d&&d.error)||'生成失败'); return }
+    var s=$('sheet'); s.innerHTML='';
+    var head=document.createElement('button');
+    head.textContent='扫码下载：'+d.name+'（'+d.hours+' 小时内有效）';
+    head.style.color='#8a9099'; head.style.fontSize='13px';
+    head.onclick=function(){ closeSheet() };
+    s.appendChild(head);
+    if(d.qr){
+      var img=document.createElement('img');
+      img.src=d.qr; img.alt='分享二维码';
+      img.style.cssText='width:220px;height:220px;display:block;margin:10px auto;background:#fff;padding:8px;border-radius:12px';
+      s.appendChild(img);
+    }
+    var cp=document.createElement('button'); cp.textContent='复制分享链接';
+    cp.onclick=function(){
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(d.url).then(function(){ toast('链接已复制') });
+      } else prompt('复制这个链接：', d.url);
+    };
+    s.appendChild(cp);
+    var cl=document.createElement('button'); cl.textContent='关闭';
+    cl.onclick=function(){ closeSheet() };
+    s.appendChild(cl);
+    s.style.display='block'; $('mask').style.display='block';
+  });
+}
+function doAlbumBackup(files){
+  if(!files || !files.length) return;
+  var base=(ROLE==='guest') ? GUESTUP : cur;
+  var list=Array.prototype.slice.call(files);
+  toast('正在比对已备份的 '+list.length+' 个文件…', 30000);
+  var meta=list.map(function(f){ return {name:f.name, size:f.size} });
+  postJson('/api/exists', {dir:base, items:meta}, function(d){
+    if(!d || !d.ok){ toast((d&&d.error)||'比对失败'); return }
+    var items=[], skipped=0;
+    list.forEach(function(f,i){
+      if(d.exists[i]) skipped++;
+      else items.push({file:f, dir:base, mk:(ROLE==='guest')});
+    });
+    if(!items.length){ toast('全部已备份，无需重复上传（'+skipped+' 个）'); return }
+    toast('跳过已传 '+skipped+' 个，开始备份 '+items.length+' 个');
+    startUpload(items);
+  });
+}
+themeLabel();
 function goShare(){
   if(ROLE === 'guest'){ toast('只有管理员可以分享'); closeDrawer(); return }
   closeDrawer(); setNav('share'); homeUsageShow(false);
@@ -3723,7 +4111,7 @@ function goFiles(){
   closeDrawer(); setNav('files'); homeUsageShow(true);
   $('devpage').classList.remove('on');
   $('secpage').classList.remove('on');
-  $('sharepage').classList.remove('on');
+  $('sharepage').classList.remove('on'); $('toolpage').classList.remove('on');
   $('aboutpage').classList.remove('on');
   $('msgpage').classList.remove('on'); $('chatpage').classList.remove('on');
   document.body.classList.remove('ondev');
@@ -3738,7 +4126,7 @@ function goDevices(){
   $('crumb').innerHTML = '<span class="dtitle2">设备</span>';
   $('grid').style.display='none';
   $('info').style.display='none';
-  $('sharepage').classList.remove('on');
+  $('sharepage').classList.remove('on'); $('toolpage').classList.remove('on');
   $('aboutpage').classList.remove('on');
   $('secpage').classList.remove('on');
   $('msgpage').classList.remove('on'); $('chatpage').classList.remove('on');
@@ -3754,7 +4142,7 @@ function goSecurity(){
   $('grid').style.display='none';
   $('info').style.display='none';
   $('devpage').classList.remove('on');
-  $('sharepage').classList.remove('on');
+  $('sharepage').classList.remove('on'); $('toolpage').classList.remove('on');
   $('aboutpage').classList.remove('on');
   $('msgpage').classList.remove('on'); $('chatpage').classList.remove('on');
   $('secpage').classList.add('on');
@@ -3888,7 +4276,7 @@ function goAbout(){
   $('crumb').innerHTML = '<span class="dtitle2">版本更新</span>';
   $('grid').style.display='none'; $('info').style.display='none';
   $('devpage').classList.remove('on'); document.body.classList.remove('ondev');
-  $('sharepage').classList.remove('on');
+  $('sharepage').classList.remove('on'); $('toolpage').classList.remove('on');
   $('secpage').classList.remove('on');
   $('msgpage').classList.remove('on'); $('chatpage').classList.remove('on');
   $('aboutpage').classList.add('on');
@@ -4313,7 +4701,7 @@ function goNotice(){
   setNav('notice'); homeUsageShow(false);
   $('crumb').innerHTML = '<span class="dtitle2">通知</span>';
   $('grid').style.display='none'; $('info').style.display='none';
-  $('devpage').classList.remove('on'); $('sharepage').classList.remove('on'); $('aboutpage').classList.remove('on');
+  $('devpage').classList.remove('on'); $('sharepage').classList.remove('on'); $('toolpage').classList.remove('on'); $('aboutpage').classList.remove('on');
   $('secpage').classList.remove('on'); $('chatpage').classList.remove('on');
   $('msgpage').classList.add('on');
   document.body.classList.add('ondev');
@@ -4325,7 +4713,7 @@ function goChat(dev, hl){
   setNav('chat'); homeUsageShow(false);
   $('crumb').innerHTML = '<span class="dtitle2">群聊</span>';
   $('grid').style.display='none'; $('info').style.display='none';
-  $('devpage').classList.remove('on'); $('sharepage').classList.remove('on'); $('aboutpage').classList.remove('on');
+  $('devpage').classList.remove('on'); $('sharepage').classList.remove('on'); $('toolpage').classList.remove('on'); $('aboutpage').classList.remove('on');
   $('secpage').classList.remove('on'); $('msgpage').classList.remove('on');
   $('chatpage').classList.add('on');
   document.body.classList.add('ondev');
@@ -5185,6 +5573,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.account = None
         BaseHTTPRequestHandler.handle_one_request(self)
 
+    def actor_name(self):
+        return '管理员' if getattr(self, 'role', 'owner') == 'owner' else \
+            (getattr(self, 'account_name', '') or '访客')
+
     def audit(self, action, detail=''):
         actor = '管理员' if getattr(self, 'role', 'owner') == 'owner' else (getattr(self, 'account_name', '') or '访客')
         audit_add(action, detail, actor=actor, account_id=(getattr(self, 'account', None) or {}).get('id', ''),
@@ -5698,7 +6090,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                           '/api/upload_init', '/api/upload_chunk'):
                 try:
                     length = int(self.headers.get('Content-Length') or 0)
-                    if 0 < length <= 65536:
+                    if 0 < length <= 262144:  # 剪贴板长文/批量 exists 查询
                         obj = json.loads(self.rfile.read(length).decode('utf-8'))
                         if isinstance(obj, dict):
                             # 字符串用于口令类参数；ids 数组用于消息勾选批量删除。
@@ -5708,8 +6100,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             # 否则有效期与启用状态会被静默丢弃。
                             data = {k: v for k, v in obj.items()
                                     if isinstance(v, str)
-                                    or (k in ('ids', 'perms') and isinstance(v, list))
-                                    or (k == 'days' and isinstance(v, int) and not isinstance(v, bool))
+                                    or (k in ('ids', 'perms', 'items') and isinstance(v, list))
+                                    or (k in ('days', 'hours') and isinstance(v, int)
+                                        and not isinstance(v, bool))
                                     or (k == 'enabled' and isinstance(v, (int, bool)))}
                 except (UnicodeDecodeError, ValueError, OSError):
                     data = {}
@@ -5722,7 +6115,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         d.update(self.json_body())
         return d
 
-    def send_file_part(self, path, ctype, disp, name, extra=None):
+    def send_file_part(self, path, ctype, disp, name, extra=None, record_rel=None):
         """流式发送文件，支持 Range（断点续传、视频拖动）。内存占用恒定为 256KB。"""
         try:
             size = os.path.getsize(path)
@@ -5787,6 +6180,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     left -= len(chunk)
             if disp == 'attachment' and left == 0:
                 log('  -> 下载完成 %s（%d/%d 字节）' % (name, length, size))
+                if record_rel and length == size:
+                    transfer_add('download', record_rel, size, self.actor_name())
             elif disp == 'attachment':
                 log('  -> 下载中断 %s（已发 %d/%d 字节）' % (name, length - left, size))
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -5835,6 +6230,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             u = urllib.parse.urlparse(self.path)
         else:
             u = parsed
+        if u.path == '/manifest.webmanifest':
+            return self.send_bytes(200, PWA_MANIFEST,
+                                   'application/manifest+json; charset=utf-8',
+                                   {'Cache-Control': 'max-age=86400'})
+        if u.path == '/sw.js':
+            return self.send_bytes(200, PWA_SW,
+                                   'application/javascript; charset=utf-8',
+                                   {'Cache-Control': 'no-cache',
+                                    'Service-Worker-Allowed': '/'})
+        if u.path in ('/icon-192.png', '/icon-512.png', '/favicon.ico'):
+            size = 512 if '512' in u.path else 192
+            return self.send_bytes(200, app_icon_png(size), 'image/png',
+                                   {'Cache-Control': 'max-age=86400'})
+        if u.path.startswith('/s/'):
+            return self.api_share_download(u.path[3:])
         if u.path == '/api/setup_status':
             return self.api_setup_status()
         if u.path == '/api/account_names':
@@ -5878,6 +6288,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.api_desk_notify()
         if u.path == '/api/list':
             return self.api_list()
+        if u.path == '/api/file_hash':
+            return self.api_file_hash()
+        if u.path == '/api/clipboard':
+            return self.api_clipboard_get()
+        if u.path == '/api/transfer_history':
+            return self.api_transfer_history()
         if u.path == '/api/deleted':
             return self.api_deleted()
         if u.path == '/api/search':
@@ -5921,6 +6337,114 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if u.path == '/thumb':
             return self.api_thumb()
         return self.send_bytes(404, 'Not found')
+
+
+    # ---------- 剪贴板同步 / 增量备份查询 / 传输历史 / 单文件分享 ----------
+    def api_clipboard_get(self):
+        if self.need_perm('view'):
+            return
+        items = list(reversed(_record_load(CLIPBOARD_FILE)))
+        return self.send_json({'ok': True, 'items': items})
+
+    def api_clipboard_set(self):
+        qs = self.query()  # 先读掉 JSON 请求体，避免连接复用时串话
+        if self.need_perm('message'):
+            return
+        ok, val = _validate_clipboard_text(qs.get('text'))
+        if not ok:
+            return self.send_json({'ok': False, 'error': val}, 400)
+        row = clipboard_add(val, self.actor_name())
+        return self.send_json({'ok': True, 'item': row})
+
+    def api_exists(self):
+        """相册增量备份：批量查询目标目录里哪些文件已存在（名+大小，带哈希更准）。"""
+        qs = self.query()
+        if self.need_perm('upload'):
+            return
+        dest = str(qs.get('dir') or '')
+        if self.guard_lock([dest]):
+            return
+        guest = getattr(self, 'role', 'owner') == 'guest'
+        if guest and not guest_write_ok(dest, self.dev_id()):
+            return self.send_json({'ok': False, 'error': '访客只能备份到自己的目录'}, 403)
+        folder = safe_path(dest)
+        items = qs.get('items')
+        if not folder or not isinstance(items, list) or len(items) > 500:
+            return self.send_json({'ok': False, 'error': '参数不对（最多 500 项）'}, 400)
+        out = []
+        for it in items:
+            if not isinstance(it, dict):
+                out.append(False)
+                continue
+            name = os.path.basename(str(it.get('name') or ''))
+            p = os.path.join(folder, name) if name else ''
+            exists = bool(name and os.path.isfile(p))
+            if exists:
+                try:
+                    exists = os.path.getsize(p) == int(it.get('size') or -1)
+                except (OSError, TypeError, ValueError):
+                    exists = False
+            if exists and it.get('sha256'):
+                try:
+                    exists = _file_sha256(p) == str(it['sha256']).lower()
+                except OSError:
+                    exists = False
+            out.append(bool(exists))
+        return self.send_json({'ok': True, 'exists': out})
+
+    def api_transfer_history(self):
+        if getattr(self, 'role', 'owner') == 'guest':
+            return self.send_json({'ok': False, 'error': '只有管理员可以查看传输记录'}, 403)
+        try:
+            limit = max(1, min(500, int(self.query().get('limit', 100))))
+        except (TypeError, ValueError):
+            limit = 100
+        items = list(reversed(_record_load(TRANSFER_FILE)))[:limit]
+        return self.send_json({'ok': True, 'items': items})
+
+    def api_share_link(self):
+        """生成单文件时效分享链接+二维码：扫码免登录下载，过期失效。"""
+        qs = self.query()
+        if self.need_perm('download'):
+            return
+        rel = str(qs.get('path') or '')
+        if self.guard_lock([rel]):
+            return
+        if self.under_lock(rel):
+            return self.send_json({'ok': False, 'error': '私人空间文件不能分享'}, 403)
+        p = safe_path(rel)
+        if not p or not os.path.isfile(p):
+            return self.send_json({'ok': False, 'error': '文件不存在'}, 404)
+        hours = _normalize_share_hours(qs.get('hours'))
+        if hours is None:
+            return self.send_json({'ok': False, 'error': '有效期需为 1-720 小时'}, 400)
+        exp = int(time.time()) + hours * 3600
+        token = _make_share_token(_sign_key(), rel_of(p), exp)
+        host = (self.headers.get('Host') or '').strip()
+        scheme = 'https' if isinstance(self.connection, ssl.SSLSocket) else 'http'
+        url = '%s://%s/s/%s' % (scheme, host, token) if host else '/s/' + token
+        qr = ''
+        png = make_qr_png(url)
+        if png:
+            qr = 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
+        self.audit('生成分享链接', '%s（%d 小时）' % (rel_of(p), hours))
+        return self.send_json({'ok': True, 'url': url, 'expires': exp,
+                               'hours': hours, 'qr': qr,
+                               'name': os.path.basename(p)})
+
+    def api_share_download(self, token):
+        rel = _parse_share_token(_sign_key(), token)
+        if not rel:
+            return self.send_bytes(403, '分享链接已过期或无效')
+        if self.under_lock(rel):
+            return self.send_bytes(403, '分享链接已过期或无效')
+        p = safe_path(rel)
+        if not p or not os.path.isfile(p):
+            return self.send_bytes(404, '文件不存在')
+        name = os.path.basename(p)
+        ctype = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        return self.send_file_part(p, ctype, 'attachment', name,
+                                   record_rel=rel)
 
     def api_share_info(self):
         """给「分享」页用：返回干净的局域网/公网地址，不含任何口令。
@@ -6320,6 +6844,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         return self.send_json({'ok': False, 'error': '未知操作'}, 400)
 
+    def api_file_hash(self):
+        """文件完整性校验：返回 SHA256。需浏览或下载权限；
+           路径经 safe_path 防穿越，私人空间走 guard_lock。"""
+        if not self.can('view') and not self.can('download'):
+            return self.send_json({'ok': False, 'error': '当前账号没有查看或下载文件权限'}, 403)
+        qs = self.query()
+        if self.guard_lock([qs.get('path', '')]):
+            return
+        p = safe_path(qs.get('path', ''))
+        if not p or not os.path.isfile(p):
+            return self.send_json({'ok': False, 'error': '文件不存在'}, 404)
+        try:
+            digest = _file_sha256(p)
+            size = os.path.getsize(p)
+        except OSError as e:
+            return self.send_json({'ok': False, 'error': '读取失败：' + oserr_msg(e)}, 500)
+        return self.send_json({'ok': True, 'path': rel_of(p),
+                               'name': os.path.basename(p), 'size': size,
+                               'size_h': human(size), 'sha256': digest})
+
     def api_list(self):
         if self.need_perm('view'):
             return
@@ -6496,7 +7040,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ext in IMAGE_EXT or ext in VIDEO_EXT or ext in AUDIO_EXT
             or ctype in SAFE_INLINE
         )
-        return self.send_file_part(p, ctype, 'inline' if inline else 'attachment', name)
+        return self.send_file_part(p, ctype, 'inline' if inline else 'attachment', name,
+                                   record_rel=qs.get('path', '') if force_dl else None)
 
     def api_zip(self):
         """下发服务端已打包好的 ZIP（支持 Range；完整发完即删除）"""
@@ -6564,6 +7109,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 perm = 'message'
             elif u.path == '/api/del_req':
                 perm = 'view'
+            elif u.path == '/api/clipboard':
+                perm = 'message'
+            elif u.path == '/api/exists':
+                perm = 'upload'
+            elif u.path == '/api/share_link':
+                perm = 'download'
             if perm and not self.can(perm):
                 self.close_connection = True
                 self.drain()
@@ -6572,6 +7123,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.drain()
                 return self.send_json({'ok': False, 'error': '当前账号没有后台管理权限'}, 403)
+        if u.path == '/api/clipboard':
+            return self.api_clipboard_set()
+        if u.path == '/api/exists':
+            return self.api_exists()
+        if u.path == '/api/share_link':
+            return self.api_share_link()
         if u.path == '/api/download':
             return self.api_download()
         if u.path == '/api/upload':
@@ -6777,9 +7334,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          % (human(got), human(total))
             }, 400)
         log('  -> 上传 %s（%s）' % (rel_of(dest), human(got)))
+        transfer_add('upload', rel_of(dest), got, self.actor_name())
         self.notify_upload(rel_of(dest), got)
+        try:
+            digest = _file_sha256(dest)
+        except OSError:
+            digest = ''
         return self.send_json({'ok': True, 'name': os.path.basename(dest),
-                               'path': rel_of(dest), 'size': got})
+                               'path': rel_of(dest), 'size': got,
+                               'sha256': digest})
 
     def notify_upload(self, rel, size):
         """v6.14：文件传完立刻通知另一头。访客上传 → 管理员；管理员上传 → 自己的其他设备"""
@@ -6935,9 +7498,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass
         log('  -> 分片上传完成 %s（%s）' % (rel_of(dest), human(total)))
+        transfer_add('upload', rel_of(dest), total, self.actor_name())
         self.notify_upload(rel_of(dest), total)
+        try:
+            digest = _file_sha256(dest)
+        except OSError:
+            digest = ''
         return self.send_json({'ok': True, 'done': True, 'offset': total, 'size': total,
-                               'name': os.path.basename(dest), 'path': rel_of(dest)})
+                               'name': os.path.basename(dest), 'path': rel_of(dest),
+                               'sha256': digest})
 
     def api_mkdir(self):
         qs = self.query()
@@ -7793,6 +8362,13 @@ if __name__ == '__main__':
     sweep_thumbs()
     sweep_deleted()
     sync_public_addr()
+    # 可选 mDNS 局域网发现：手机可用 http://phoneshare.local:端口 访问；
+    # PS_MDNS=0 关闭。广播失败（端口占用等）静默跳过，不影响主服务。
+    if (os.environ.get('PS_MDNS') or '1').strip() != '0':
+        try:
+            _start_mdns(ip_local, (os.environ.get('PS_MDNS_NAME') or 'phoneshare').strip())
+        except Exception:
+            pass
     # 可选 HTTPS：设置 PS_TLS=1 或命令行带 --https 时启用，默认保持明文 HTTP。
     use_tls = ('--https' in sys.argv) or (os.environ.get('PS_TLS') or '').strip() == '1'
     cert_file = key_file = None

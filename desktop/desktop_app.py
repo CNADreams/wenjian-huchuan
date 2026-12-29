@@ -86,6 +86,7 @@ APIS = [
     (user32.OpenClipboard, [HWND], BOOL),
     (user32.EmptyClipboard, [], BOOL),
     (user32.SetClipboardData, [UINT, PVOID], PVOID),
+    (user32.GetClipboardData, [UINT], PVOID),
     (user32.CloseClipboard, [], BOOL),
     (gdi32.CreateFontIndirectW, [PVOID], PVOID),
     (gdi32.GetTextExtentPoint32W, [PVOID, wintypes.LPCWSTR, INT, PVOID], BOOL),
@@ -737,20 +738,65 @@ def rgb(r, g, b):
     return r | (g << 8) | (b << 16)
 
 
-# 与网页端 style 变量一致的浅色主题配色
-COL_BG = rgb(243, 245, 249)          # --bg   #f3f5f9
-COL_CARD = rgb(255, 255, 255)        # --card #ffffff
-COL_CARD2 = rgb(246, 248, 251)       # --card2 #f6f8fb
-COL_LINE = rgb(228, 232, 240)        # --line #e4e8f0
-COL_TXT = rgb(20, 25, 34)            # --txt  #141922
-COL_SUB = rgb(121, 131, 154)         # --sub  #79839a
-COL_ACCENT = rgb(53, 104, 240)       # --accent #3568f0
-COL_ACCENT_DK = rgb(43, 86, 207)
-COL_ACCENT2 = rgb(233, 239, 255)     # --accent2 #e9efff
-COL_DANGER = rgb(221, 71, 71)        # --danger #dd4747
-COL_DANGER2 = rgb(253, 238, 238)     # --danger2 #fdeeee
-COL_DANGER_LINE = rgb(247, 212, 212)
-COL_ROW_ALT = rgb(250, 251, 253)
+# 主题配色：跟随系统（注册表 AppsUseLightTheme）/浅色/深色，
+# 偏好存 desktop_prefs.json 的 theme 字段，切换后重启生效（画刷在启动时创建）。
+try:
+    from ps_desktop_common import (palette_for as _palette_for,
+                                   normalize_theme_mode as _norm_theme,
+                                   check_update as _check_update,
+                                   THEME_TXT as _THEME_TXT)
+except ImportError:
+    try:
+        from desktop.ps_desktop_common import (palette_for as _palette_for,
+                                               normalize_theme_mode as _norm_theme,
+                                               check_update as _check_update,
+                                               THEME_TXT as _THEME_TXT)
+    except ImportError:  # 单文件部署降级：固定浅色、无更新检查
+        _THEME_TXT = {'system': '跟随系统', 'light': '浅色', 'dark': '深色'}
+
+        def _norm_theme(v):
+            return v if v in _THEME_TXT else 'system'
+
+        def _palette_for(mode, sys_dark=None):
+            return {'BG': rgb(243, 245, 249), 'CARD': rgb(255, 255, 255),
+                    'CARD2': rgb(246, 248, 251), 'LINE': rgb(228, 232, 240),
+                    'TXT': rgb(20, 25, 34), 'SUB': rgb(121, 131, 154),
+                    'ACCENT': rgb(53, 104, 240), 'ACCENT_DK': rgb(43, 86, 207),
+                    'ACCENT2': rgb(233, 239, 255), 'DANGER': rgb(221, 71, 71),
+                    'DANGER2': rgb(253, 238, 238),
+                    'DANGER_LINE': rgb(247, 212, 212),
+                    'ROW_ALT': rgb(250, 251, 253)}
+
+        def _check_update(ver, opener=None, timeout=6):
+            return None
+
+
+def _early_prefs():
+    try:
+        path = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')),
+                            APP, 'desktop_prefs.json')
+        with open(path, encoding='utf-8') as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+THEME_MODE = _norm_theme(_early_prefs().get('theme'))
+_PAL = _palette_for(THEME_MODE)
+COL_BG = _PAL['BG']
+COL_CARD = _PAL['CARD']
+COL_CARD2 = _PAL['CARD2']
+COL_LINE = _PAL['LINE']
+COL_TXT = _PAL['TXT']
+COL_SUB = _PAL['SUB']
+COL_ACCENT = _PAL['ACCENT']
+COL_ACCENT_DK = _PAL['ACCENT_DK']
+COL_ACCENT2 = _PAL['ACCENT2']
+COL_DANGER = _PAL['DANGER']
+COL_DANGER2 = _PAL['DANGER2']
+COL_DANGER_LINE = _PAL['DANGER_LINE']
+COL_ROW_ALT = _PAL['ROW_ALT']
 
 SP_NORMAL = 0
 SP_DRAWITEM = 0x002B
@@ -1060,7 +1106,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # 桌面软件级偏好：缓存目录 / 关闭行为 / 开机自启（插入到 login_flow 之前）
 PREFS_FILE = os.path.join(CFG_DIR, 'desktop_prefs.json')
 QUIT_FILE = os.path.join(CFG_DIR, '.quit_request')
-PREFS = {'cache_dir': '', 'close_action': 'ask'}
+PREFS = {'cache_dir': '', 'close_action': 'ask', 'theme': 'system',
+         'update_check': True}
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 RUN_NAME = '手机互传'
 CLOSE_TXT = {'ask': '每次询问', 'background': '最小化到托盘（后台运行）', 'exit': '退出整个程序'}
@@ -1068,7 +1115,8 @@ CLOSE_TXT = {'ask': '每次询问', 'background': '最小化到托盘（后台�
 
 def load_prefs():
     """读取桌面偏好；配置文件缺失时立即落盘默认设置，便于后续修改稳定保存。"""
-    d = {'cache_dir': '', 'close_action': 'ask'}
+    d = {'cache_dir': '', 'close_action': 'ask', 'theme': 'system',
+         'update_check': True}
     bad = False
     try:
         with open(PREFS_FILE, encoding='utf-8') as f:
@@ -1078,6 +1126,9 @@ def load_prefs():
                 d['cache_dir'] = obj['cache_dir']
             if obj.get('close_action') in CLOSE_TXT:
                 d['close_action'] = obj['close_action']
+            d['theme'] = _norm_theme(obj.get('theme'))
+            if isinstance(obj.get('update_check'), bool):
+                d['update_check'] = obj['update_check']
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
@@ -1096,7 +1147,9 @@ def save_prefs():
         os.makedirs(CFG_DIR, exist_ok=True)
         tmp = PREFS_FILE + '.tmp'
         payload = {'cache_dir': str(PREFS.get('cache_dir') or ''),
-                   'close_action': str(PREFS.get('close_action') or 'ask')}
+                   'close_action': str(PREFS.get('close_action') or 'ask'),
+                   'theme': _norm_theme(PREFS.get('theme')),
+                   'update_check': bool(PREFS.get('update_check', True))}
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(payload, f, ensure_ascii=False, indent=1)
             f.flush()
@@ -1105,7 +1158,9 @@ def save_prefs():
         with open(PREFS_FILE, encoding='utf-8') as f:
             back = json.load(f)
         if back.get('cache_dir') != payload['cache_dir'] or \
-                back.get('close_action') != payload['close_action']:
+                back.get('close_action') != payload['close_action'] or \
+                back.get('theme') != payload['theme'] or \
+                back.get('update_check') != payload['update_check']:
             raise OSError('写入后校验不一致')
         return True
     except (OSError, ValueError) as ex:
@@ -3195,9 +3250,11 @@ def load_share():
     STATE['share_lan'] = lan
     target = share_qr_text()
     rows = [
-        {'key': 'public', 'avatar': icon_av('globe'), 'title': '公网地址',
+        {'key': 'public', 'avatar': icon_av('globe'),
+         'title': '⚠ 公网访问已开启' if public else '公网地址',
          'body': public or '未开启（请运行桌面上的「启动公网访问」）',
-         'desc': '发给家人朋友时使用；未开启时二维码改用本机地址',
+         'desc': ('任何人拿到此地址都能尝试登录，请用强密码；不用时请运行「停止公网访问」'
+                  if public else '发给家人朋友时使用；未开启时二维码改用本机地址'),
          'actions': ([('复制', 'primary', 'copy_addr'), ('打开网页版', 'default', 'open_web')]
                      if public else [('复制本机地址', 'default', 'copy_lan')])},
         {'key': 'lan', 'avatar': icon_av('monitor'), 'title': '本机地址',
@@ -3772,44 +3829,35 @@ def perms_text(perms):
 
 # 临时账号有效期选项：天数，0 表示永不过期
 TTL_OPTIONS = [(3, '3 天'), (7, '7 天'), (30, '30 天'), (365, '1 年'), (0, '永不过期')]
-# 账号口令本地留档：服务端只存哈希，这里记住刚生成的明文，便于「一键复制」发给对方
+# 账号口令本地留档：服务端只存哈希，这里记住刚生成的明文，便于「一键复制」发给对方。
+# 落盘前用 Windows DPAPI 加密（见 creds_store.py），旧版明文文件读到时自动迁移；
+# DPAPI 不可用时不落盘明文，按「本机未留档」处理。
 CREDS_FILE = os.path.join(CFG_DIR, '账号口令.json')
+try:
+    from creds_store import CredsStore as _CredsStore
+except ImportError:  # 以包方式导入时
+    from desktop.creds_store import CredsStore as _CredsStore
+
+
+def _creds_store():
+    return _CredsStore(CREDS_FILE)
 
 
 def creds_load():
-    try:
-        with open(CREDS_FILE, encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return _creds_store().load()
 
 
 def creds_save(data):
-    try:
-        os.makedirs(CFG_DIR, exist_ok=True)
-        tmp = CREDS_FILE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, CREDS_FILE)
-    except OSError:
-        pass
+    return _creds_store().save(data)
 
 
 def creds_remember(acc_id, name, pw):
-    """记住刚创建的账号口令，供一键复制使用。"""
-    if not acc_id:
-        return
-    data = creds_load()
-    data[acc_id] = {'name': name, 'pass': pw, 'at': int(time.time())}
-    creds_save(data)
+    """记住刚创建的账号口令，供一键复制使用（DPAPI 加密落盘）。"""
+    return _creds_store().remember(acc_id, name, pw)
 
 
 def creds_forget(acc_id):
-    data = creds_load()
-    if acc_id in data:
-        del data[acc_id]
-        creds_save(data)
+    return _creds_store().forget(acc_id)
 
 
 def ttl_text(days):
@@ -4316,13 +4364,40 @@ def load_system():
          'desc': '清理后图片首次显示会重新生成缩略图',
          'avatar': icon_av('image'),
          'actions': ([('清理缓存', 'default', 'cache_clear_srv')] if owner else [])},
+        {'key': 'theme', 'title': '外观主题',
+         'body': '当前：' + _THEME_TXT.get(prefs.get('theme'), '跟随系统'),
+         'desc': '跟随 Windows 深浅色，或固定浅色/深色；切换后重启桌面端生效',
+         'avatar': icon_av('image'),
+         'actions': [('跟随系统', 'primary' if prefs.get('theme') == 'system' else 'default', 'theme_system'),
+                     ('浅色', 'primary' if prefs.get('theme') == 'light' else 'default', 'theme_light'),
+                     ('深色', 'primary' if prefs.get('theme') == 'dark' else 'default', 'theme_dark')]},
+        {'key': 'update', 'title': '自动检查更新',
+         'body': '已开启' if prefs.get('update_check', True) else '已关闭',
+         'desc': '启动时查 GitHub Releases 最新版，有新版才提示；失败静默',
+         'avatar': icon_av('globe'),
+         'actions': [('关闭' if prefs.get('update_check', True) else '开启',
+                      'default', 'update_toggle'),
+                     ('立即检查', 'primary', 'update_now')]},
+        {'key': 'clip', 'title': '剪贴板同步',
+         'body': '把本机剪贴板文字发到手机，或取手机发来的文字',
+         'desc': '与网页端「剪贴板同步」共用，保留最近 20 条',
+         'avatar': icon_av('chip'),
+         'actions': [('发送本机剪贴板', 'primary', 'clip_send'),
+                     ('取最新一条', 'default', 'clip_get')]},
+        {'key': 'hist', 'title': '传输记录',
+         'body': '最近的上传与下载（仅管理员）',
+         'desc': '账号、文件、大小、时间',
+         'avatar': icon_av('bell'),
+         'actions': [('查看记录', 'primary', 'hist_view')]},
         {'key': 'diag', 'title': '本机环境', 'body': '一键检测并修复运行环境',
          'desc': '调用本机的「一键检测修复」脚本',
          'avatar': icon_av('gear'), 'actions': [('一键检测修复', 'primary', 'diag')]},
         {'key': 'port', 'title': '本机端口', 'body': port, 'avatar': icon_av('chip'),
          'desc': '桌面端、网页端、手机端共用此端口', 'actions': []},
-        {'key': 'public', 'title': '公网地址', 'body': public, 'avatar': icon_av('globe'),
-         'desc': '由桌面上的「启动公网访问」提供', 'actions': []},
+        {'key': 'public', 'title': '⚠ 公网访问已开启' if public != '未开启' else '公网地址',
+         'body': public, 'avatar': icon_av('globe'),
+         'desc': ('任何人拿到此地址都能尝试登录；不用时请运行「停止公网访问」'
+                  if public != '未开启' else '由桌面上的「启动公网访问」提供'), 'actions': []},
     ]
     cl_set(user32.GetDlgItem(STATE['hwnd'], CID_SYS_INFO), rows, on_action=system_row_action)
     log_status('系统设置已刷新')
@@ -4406,6 +4481,115 @@ def system_row_action(row, key):
         admin_clear_cache()
     elif key == 'diag':
         admin_diag()
+    elif key in ('theme_system', 'theme_light', 'theme_dark'):
+        PREFS['theme'] = key.split('_', 1)[1]
+        save_prefs()
+        log_status('外观主题已设为%s，重启桌面端后生效' % _THEME_TXT[PREFS['theme']])
+        load_system()
+    elif key == 'update_toggle':
+        PREFS['update_check'] = not PREFS.get('update_check', True)
+        save_prefs()
+        load_system()
+    elif key == 'update_now':
+        check_update_async(manual=True)
+    elif key == 'clip_send':
+        clip_send_local()
+    elif key == 'clip_get':
+        clip_fetch_latest()
+    elif key == 'hist_view':
+        hist_view()
+
+
+
+def _clipboard_text():
+    """读本机剪贴板文字（CF_UNICODETEXT=13），没有返回 ''。"""
+    if not user32.OpenClipboard(None):
+        return ''
+    try:
+        h = user32.GetClipboardData(13)
+        if not h:
+            return ''
+        ptr = kernel32.GlobalLock(h)
+        if not ptr:
+            return ''
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(h)
+    except Exception:
+        return ''
+    finally:
+        user32.CloseClipboard()
+
+
+def clip_send_local():
+    text = _clipboard_text()
+    if not text.strip():
+        msgbox('本机剪贴板里没有文字', TITLE, MB_OK | MB_ICONWARNING)
+        return
+    ok, obj, _ = post('/api/clipboard', text=text[:20000])
+    if ok and obj.get('ok'):
+        log_status('已把本机剪贴板同步到手机/网页端')
+    else:
+        show_error('剪贴板同步失败', obj)
+
+
+def clip_fetch_latest():
+    ok, obj, _ = api('GET', '/api/clipboard')
+    items = obj.get('items') if ok and obj.get('ok') else None
+    if not items:
+        msgbox('还没有同步过的文字', TITLE, MB_OK | MB_ICONINFORMATION)
+        return
+    latest = items[0]
+    if copy_to_clipboard(latest.get('text', '')):
+        log_status('已复制最新剪贴板文字（来自 %s）' % latest.get('actor', ''))
+    else:
+        msgbox(latest.get('text', ''), '剪贴板最新一条', MB_OK | MB_ICONINFORMATION)
+
+
+def hist_view():
+    ok, obj, _ = api('GET', '/api/transfer_history?limit=30')
+    if not ok or not obj.get('ok'):
+        show_error('读取传输记录失败', obj)
+        return
+    lines = []
+    for it in obj.get('items', []):
+        when = time.strftime('%m-%d %H:%M', time.localtime(it.get('t', 0)))
+        kind = '上传' if it.get('kind') == 'upload' else '下载'
+        lines.append('%s  %s  %s  %s  %s' % (
+            when, kind, it.get('actor', ''), it.get('path', ''),
+            human_size(it.get('size', 0))))
+    msgbox('\r\n'.join(lines) or '还没有传输记录', '传输记录（最近 30 条）',
+           MB_OK | MB_ICONINFORMATION)
+
+
+def human_size(n):
+    n = int(n or 0)
+    if n >= 1073741824:
+        return '%.2f GB' % (n / 1073741824)
+    if n >= 1048576:
+        return '%.1f MB' % (n / 1048576)
+    if n >= 1024:
+        return '%.0f KB' % (n / 1024)
+    return '%d B' % n
+
+
+def check_update_async(manual=False):
+    """后台查 GitHub 最新版；有新版才弹窗，失败静默（手动检查时才反馈）。"""
+    def work():
+        rel = _check_update(VER)
+        if rel:
+            if msgbox('发现新版本 v%s（当前 v%s）。\r\n\r\n点「确定」打开下载页。'
+                      % (rel['tag'], VER), '手机互传有新版本',
+                      MB_OKCANCEL | MB_ICONINFORMATION) == 1:
+                try:
+                    os.startfile(rel['url'])
+                except OSError:
+                    pass
+        elif manual:
+            msgbox('当前已是最新版本 v%s（或暂时连不上 GitHub）' % VER,
+                   TITLE, MB_OK | MB_ICONINFORMATION)
+    threading.Thread(target=work, daemon=True).start()
 
 
 def load_admin():
@@ -5996,7 +6180,8 @@ def main_proc(hwnd, message, wparam, lparam):
             CID_D_UNBAN: lambda: ban_action('unban'),
             CID_D_BAN: lambda: ban_action('ban'),
             CID_D_REFRESH: load_devices,
-            CID_A_USAGE: load_about, CID_A_HOME: about_home, CID_A_CHECK: load_about,
+            CID_A_USAGE: load_about, CID_A_HOME: about_home,
+            CID_A_CHECK: lambda: check_update_async(manual=True),
             CID_M_PW: lambda: admin_change_pw('口令码'),
             CID_M_BANCFG: admin_bancfg, CID_M_LOCK: admin_lock,
             CID_M_UNLOCK: admin_unlock, CID_M_CACHE: admin_clear_cache,
@@ -6094,6 +6279,8 @@ def main():
     if not check_auth(hwnd):
         return 0
     load_dir('')
+    if PREFS.get('update_check', True):
+        check_update_async()
     enable_drop_tree(hwnd)
     user32.SetForegroundWindow(hwnd)
 

@@ -22,6 +22,7 @@ $cf   = Join-Path $prog 'cloudflared.exe'
 $log  = Join-Path $prog 'cloudflared.log'
 $addr = Join-Path $prog '公网地址.txt'
 $portFile = Join-Path $prog 'port.txt'
+$expiryFile = Join-Path $prog '公网访问到期.txt'  # 自动关闭时刻（ISO 时间），watchdog 到期关隧道
 $localPort = 8080
 # v8.2：部分移动网络拦截 443，公网地址统一带 Cloudflare 备用 HTTPS 端口
 $publicPort = 8443
@@ -59,6 +60,7 @@ if ($Show) {
     Say ('  隧道进程 : ' + $(if (Running) { '运行中' } else { '未运行' }))
     Say ('  公网地址 : ' + $(if ($u) { $u } else { '（还没有，先双击 启动公网访问.cmd）' })) $(if ($u) { 'Green' } else { 'Yellow' })
     Say ('  地址文件 : ' + $addr)
+    if (Test-Path $expiryFile) { Say ('  自动关闭 : ' + (Get-Content $expiryFile -Raw -Encoding UTF8).Trim() + '（到期由自检脚本关闭）') 'Yellow' }
     Say ('  局域网地址: http://' + ((Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
             Where-Object { $_.IPAddress -notlike '127.*' -and $_.PrefixOrigin -ne 'WellKnown' } |
             Select-Object -First 1).IPAddress) + ':' + $localPort) 'Gray'
@@ -71,12 +73,49 @@ if ($Show) {
 Say ''
 Say '======== 启动公网访问（Cloudflare 隧道）========' 'Cyan'
 
+
+# ---------------- 安全检查：警告 / 强密码 / 确认 ----------------
+# 公网隧道 = 把文件服务暴露给整个互联网，只靠账号密码挡着。
+Say ''
+Say '  ⚠ 警告：公网访问开启后，任何人拿到地址都能尝试登录你的文件服务。' 'Red'
+Say '     请确认管理员密码足够强（建议 12 位以上、字母+数字+符号混合），' 'Yellow'
+Say '     不用时请及时运行「停止公网访问」；默认 2 小时后自动关闭。' 'Yellow'
+$adminPw = ''
+foreach ($setName in @('后台设置.txt', 'auth.txt')) {
+    $setPath = Join-Path $prog $setName
+    if (Test-Path $setPath) {
+        foreach ($line in [IO.File]::ReadAllLines($setPath, [Text.Encoding]::UTF8)) {
+            if ($line -match '^\s*(口令码|管理员密码|密码)\s*[：:]\s*(.+?)\s*$') { $adminPw = $Matches[2]; break }
+        }
+        if ($adminPw) { break }
+    }
+}
+$pwWeak = $false; $pwWhy = ''
+if (-not $adminPw) { $pwWeak = $true; $pwWhy = '未检测到管理员密码（可能尚未设置）' }
+elseif ($adminPw.Length -lt 12) { $pwWeak = $true; $pwWhy = ('管理员密码只有 ' + $adminPw.Length + ' 位（建议至少 12 位）') }
+elseif (($adminPw -notmatch '[A-Za-z]') -or ($adminPw -notmatch '\d')) { $pwWeak = $true; $pwWhy = '管理员密码缺少字母或数字混合' }
+if ($pwWeak -and -not $Force) {
+    Say ('  ✖ 已拒绝开启公网访问：' + $pwWhy) 'Red'
+    Say '     请先在后台设置里改强密码；确要强行开启可加参数 -Force。' 'Yellow'
+    if (-not $Silent) { Read-Host '按回车关闭' | Out-Null }
+    exit 2
+}
+if ($pwWeak) { Say ('  ⚠ 强行开启（-Force）：' + $pwWhy) 'Red' }
+if (-not $Silent -and -not $Force) {
+    $ans = Read-Host '  确认开启公网访问？输入 y 继续'
+    if ($ans -notmatch '^[yY]') { Say '  已取消。' 'Yellow'; exit 0 }
+}
+if ($Hours -le 0) { $Hours = 2 }
+
 if (-not (Test-Path $cf)) { Say ('  找不到 cloudflared.exe：' + $cf) 'Red'; exit 1 }
 
 if (Running) {
     $u = Get-PublicUrl
     Say ('  隧道已在运行，无需重复启动') 'Yellow'
     Say ('  当前公网地址 : ' + $u) 'Green'
+    $exp = (Get-Date).AddHours($Hours).ToString('yyyy-MM-ddTHH:mm:ss')
+    [IO.File]::WriteAllText($expiryFile, $exp, (New-Object Text.UTF8Encoding($false)))
+    Say ('  自动关闭   : ' + $exp + '（已顺延）') 'Yellow'
     if (-not $Silent) { Read-Host '按回车关闭' | Out-Null }
     exit 0
 }
@@ -119,6 +158,8 @@ if ($url) {
     ) -join "`r`n"
     [IO.File]::WriteAllText($addr, $text, (New-Object Text.UTF8Encoding($true)))
     [IO.File]::WriteAllText((Join-Path $prog '公网访问已启用.txt'), (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), (New-Object Text.UTF8Encoding($false)))
+    $exp = (Get-Date).AddHours($Hours).ToString('yyyy-MM-ddTHH:mm:ss')
+    [IO.File]::WriteAllText($expiryFile, $exp, (New-Object Text.UTF8Encoding($false)))
 
     # 2026-12-05：把最新地址同步进 后台设置.txt，与私人空间里的 公网地址.txt 始终一致。
     # 服务端 serve.py 的 sync_public_addr() 做的是同一件事，两边任一先跑都能对齐。
@@ -178,6 +219,7 @@ if ($url) {
     Say ('  ✔ 公网地址 : ' + $url) 'Green'
     Say ('  已写入     : ' + $addr) 'Gray'
     Say ('  手机上打开这个地址 → 输口令 → 就能用了（流量/任何网络都行）') 'Gray'
+    Say ('  ⚠ 公网访问已开启，将于 ' + $exp + ' 自动关闭；提前关闭请运行「停止公网访问」') 'Yellow'
     try {
         $r = Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 20
         Say ('  自检       : HTTP ' + $r.StatusCode + ' ✔') 'Green'
