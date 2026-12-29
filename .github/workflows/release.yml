@@ -21,20 +21,16 @@ jobs:
           python -m pip install -r requirements.txt pyinstaller
       - name: Run tests
         run: python -m unittest discover -s tests -v
-      - name: Build service and desktop
+      - name: Build single exe
         working-directory: desktop
         run: |
-          pyinstaller --noconfirm pstool-service.spec
-          pyinstaller --noconfirm desktop_app.spec
-          copy dist\pstool-service.exe .
-          copy dist\desktop_app.exe .
           pyinstaller --noconfirm "手机互传.spec"
       - name: Package update zip and checksums
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}".TrimStart('v')
           $pkg = "PhoneShare-v$ver-win.zip"
-          Compress-Archive -Path "desktop/dist/手机互传.exe","desktop/pstool-service.exe","desktop/desktop_app.exe" -DestinationPath $pkg
+          Compress-Archive -Path "desktop/dist/手机互传.exe" -DestinationPath $pkg
           $hash = (Get-FileHash $pkg -Algorithm SHA256).Hash.ToLower()
           "$hash  $pkg" | Out-File -Encoding ascii SHA256SUMS
           echo "PKG=$pkg" >> $env:GITHUB_ENV
@@ -43,5 +39,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view "${{ github.ref_name }}" 2>$null; if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" --title "手机互传 ${{ github.ref_name }}" --generate-notes }
+          gh release view "${{ github.ref_name }}" 2>$null; if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --generate-notes }
           gh release upload "${{ github.ref_name }}" "$env:PKG" SHA256SUMS --clobber
