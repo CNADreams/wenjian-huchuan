@@ -645,7 +645,7 @@ MAX_GUEST_UPLOAD = 2 * 1024 ** 3  # 访客单文件上限 2GB
 ZIPDIR = os.path.join(BASE, '_zipcache')
 UPCHUNK_DIR = os.path.join(BASE, '_uploadcache')
 COOKIE = 'psauth'
-VERSION = '11.4.2'  # 与 desktop/version.py 保持一致
+VERSION = '11.4.3'  # 与 desktop/version.py 保持一致
 
 # ---- 登录凭证签名（v6.13）----
 # Cookie 里不再放口令本身，放的是「用本机密钥对口令做的签名」。

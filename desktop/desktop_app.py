@@ -749,13 +749,13 @@ def rgb(r, g, b):
 try:
     from ps_desktop_common import (palette_for as _palette_for,
                                    normalize_theme_mode as _norm_theme,
-                                   check_update as _check_update,
+                                   check_update_result as _check_update_result,
                                    THEME_TXT as _THEME_TXT)
 except ImportError:
     try:
         from desktop.ps_desktop_common import (palette_for as _palette_for,
                                                normalize_theme_mode as _norm_theme,
-                                               check_update as _check_update,
+                                               check_update_result as _check_update_result,
                                                THEME_TXT as _THEME_TXT)
     except ImportError:  # 单文件部署降级：固定浅色、无更新检查
         _THEME_TXT = {'system': '跟随系统', 'light': '浅色', 'dark': '深色'}
@@ -773,8 +773,9 @@ except ImportError:
                     'DANGER_LINE': rgb(247, 212, 212),
                     'ROW_ALT': rgb(250, 251, 253)}
 
-        def _check_update(ver, opener=None, timeout=6):
-            return None
+        def _check_update_result(ver, opener=None, timeout=6):
+            return {'status': 'error', 'release': None, 'source': '',
+                    'error': '更新组件不可用'}
 
 
 def _early_prefs():
@@ -4398,7 +4399,7 @@ def load_system():
                      ('深色', 'primary' if prefs.get('theme') == 'dark' else 'default', 'theme_dark')]},
         {'key': 'update', 'title': '自动检查更新',
          'body': '已开启' if prefs.get('update_check', True) else '已关闭',
-         'desc': '启动时查 GitHub Releases，有新版弹窗看更新日志，确认后软件内下载更新；失败静默',
+         'desc': '启动时查 GitHub Releases（连不上自动走国内镜像），有新版弹窗看更新日志，确认后软件内下载更新；失败静默',
          'avatar': icon_av('globe'),
          'actions': [('关闭' if prefs.get('update_check', True) else '开启',
                       'default', 'update_toggle'),
@@ -4600,9 +4601,10 @@ def human_size(n):
 
 
 def check_update_async(manual=False):
-    """后台查 GitHub 最新版；有新版弹窗显示更新日志，确认后软件内下载更新。"""
+    """后台多源查最新版（GitHub→国内镜像）；有新版弹窗，确认后软件内更新。"""
     def work():
-        rel = _check_update(VER)
+        result = _check_update_result(VER)
+        rel = result.get('release')
         if rel:
             notes = (rel.get('body') or '').strip()[:600]
             text = '发现新版本 v%s（当前 v%s）。' % (rel['tag'], VER)
@@ -4612,8 +4614,12 @@ def check_update_async(manual=False):
             if msgbox(text, '手机互传有新版本',
                       MB_OKCANCEL | MB_ICONINFORMATION) == 1:
                 run_online_update(rel)
+        elif manual and result.get('status') == 'error':
+            msgbox('检查更新失败：暂时连不上 GitHub 及镜像源，'
+                   '请检查网络后重试。\r\n当前版本 v%s，未能确认是否为最新版。'
+                   % VER, TITLE, MB_OK | MB_ICONWARNING)
         elif manual:
-            msgbox('当前已是最新版本 v%s（或暂时连不上 GitHub）' % VER,
+            msgbox('当前已是最新版本 v%s' % VER,
                    TITLE, MB_OK | MB_ICONINFORMATION)
     threading.Thread(target=work, daemon=True).start()
 
@@ -4624,7 +4630,8 @@ def run_online_update(rel):
     任一步失败都保留旧版并友好提示，绝不安装校验失败的包。
     """
     try:
-        from ps_desktop_common import (select_update_asset, download_file,
+        from ps_desktop_common import (select_update_asset,
+                                       download_with_fallback,
                                        parse_sha256sums, verify_package,
                                        safe_extract, build_update_script)
     except ImportError:
@@ -4644,9 +4651,14 @@ def run_online_update(rel):
             if total:
                 log_status('正在下载更新 v%s… %d%%'
                            % (rel['tag'], done * 100 // total))
-        download_file(pkg['url'], zip_path, progress=progress)
+        # 更新包优先走检查更新成功的那条源，失败再按回退链换源；
+        # SHA256SUMS 优先走其他源交叉核对，防单个镜像同时篡改包与校验值。
+        source = rel.get('source_prefix', '')
+        download_with_fallback(pkg['url'], zip_path, preferred_source=source,
+                               progress=progress, timeout=180)
         sums_path = os.path.join(tmp, 'SHA256SUMS')
-        download_file(sums['url'], sums_path)
+        download_with_fallback(sums['url'], sums_path,
+                               preferred_source=source, exclude_first=True)
         with open(sums_path, encoding='utf-8', errors='replace') as f:
             expected = parse_sha256sums(f.read(), pkg['name'])
         if not verify_package(zip_path, expected):

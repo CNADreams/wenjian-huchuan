@@ -11,6 +11,15 @@ import urllib.request
 GITHUB_REPO = 'CNADreams/wenjian-huchuan'
 RELEASES_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
 RELEASES_PAGE = 'https://github.com/%s/releases' % GITHUB_REPO
+# 更新源回退链：空前缀为 GitHub 直连，其余为国内可达的 ghproxy 类镜像前缀
+# （用法：镜像前缀 + 原始 GitHub/API URL）。镜像只做中转，下载后仍须
+# SHA256 校验通过才安装；SHA256SUMS 优先从与更新包不同的源获取交叉核对。
+UPDATE_MIRROR_PREFIXES = (
+    'https://gh-proxy.com/',
+    'https://gh-proxy.org/',
+    'https://tvv.tw/',
+)
+UPDATE_SOURCES = ('',) + UPDATE_MIRROR_PREFIXES
 
 THEME_MODES = ('system', 'light', 'dark')
 THEME_TXT = {'system': '跟随系统', 'light': '浅色', 'dark': '深色'}
@@ -107,22 +116,56 @@ def parse_release(data):
             'url': str(data.get('html_url') or RELEASES_PAGE)}
 
 
+def mirror_url(url, prefix=''):
+    """给原始 GitHub/API URL 拼镜像前缀；prefix 必须是已知更新源。"""
+    if prefix not in UPDATE_SOURCES:
+        raise ValueError('未知更新源，拒绝使用')
+    return prefix + url if prefix else url
+
+
+def ordered_update_sources(preferred=''):
+    """preferred 源排第一，其余按回退链顺序跟随（去重）。"""
+    if preferred not in UPDATE_SOURCES:
+        preferred = ''
+    return [preferred] + [s for s in UPDATE_SOURCES if s != preferred]
+
+
+def check_update_result(current_ver, opener=None, timeout=6, sources=None):
+    """多源依次查最新 Release，区分「有新版 / 已最新 / 连不上」。
+
+    返回 {'status': 'update'|'latest'|'error', 'release': dict|None,
+    'source': 成功源前缀, 'error': 全部失败时的末次错误}。
+    任一源成功即停；release 带 source_prefix，下载走同一条源。
+    """
+    open_fn = opener.open if opener is not None else urllib.request.urlopen
+    last_error = ''
+    for prefix in (UPDATE_SOURCES if sources is None else sources):
+        try:
+            req = urllib.request.Request(
+                mirror_url(RELEASES_API, prefix),
+                headers={'Accept': 'application/vnd.github+json',
+                         'User-Agent': 'PhoneShare/' + str(current_ver)})
+            with open_fn(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            rel = parse_release_full(data)
+            if not rel:
+                raise ValueError('更新源返回的数据无法识别')
+        except Exception as ex:  # 网络/解析失败都换下一个源
+            last_error = str(ex) or ex.__class__.__name__
+            continue
+        rel['source_prefix'] = prefix
+        status = 'update' if is_newer(rel['tag'], current_ver) else 'latest'
+        return {'status': status,
+                'release': rel if status == 'update' else None,
+                'source': prefix, 'error': ''}
+    return {'status': 'error', 'release': None, 'source': '',
+            'error': last_error}
+
+
 def check_update(current_ver, opener=None, timeout=6):
-    """查 GitHub 最新 Release；有新版返回 dict，否则 None。失败静默。"""
-    try:
-        req = urllib.request.Request(
-            RELEASES_API,
-            headers={'Accept': 'application/vnd.github+json',
-                     'User-Agent': 'PhoneShare/' + str(current_ver)})
-        open_fn = opener.open if opener is not None else urllib.request.urlopen
-        with open_fn(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-        rel = parse_release_full(data)
-        if rel and is_newer(rel['tag'], current_ver):
-            return rel
-    except Exception:
-        pass
-    return None
+    """兼容旧接口：有新版返回 dict，否则 None（自动检查失败静默）。"""
+    return check_update_result(current_ver, opener=opener,
+                               timeout=timeout)['release']
 
 
 # ---------- 内置在线更新 ----------
@@ -151,16 +194,32 @@ def parse_release_full(data):
     return base
 
 
+def normalize_asset_url(url):
+    """剥掉已知镜像前缀还原官方 URL；非官方资产返回 None。"""
+    url = str(url or '')
+    for prefix in UPDATE_MIRROR_PREFIXES:
+        if url.startswith(prefix):
+            url = url[len(prefix):]
+            break
+    return url if url.startswith(OFFICIAL_ASSET_PREFIX) else None
+
+
 def select_update_asset(rel):
-    """挑更新包与校验文件；URL 必须来自官方仓库 Release，否则拒绝。"""
+    """挑更新包与校验文件；URL 必须来自官方仓库 Release，否则拒绝。
+
+    镜像可能把资产 URL 改写成带前缀形式，先还原成官方 URL 再判断，
+    实际下载时按成功源重新拼前缀。
+    """
     pkg = sums = None
     for a in (rel or {}).get('assets') or []:
-        if not a['url'].startswith(OFFICIAL_ASSET_PREFIX):
+        url = normalize_asset_url(a.get('url'))
+        if not url:
             continue
-        if UPDATE_ASSET_RE.match(a['name']):
-            pkg = a
-        elif a['name'] == 'SHA256SUMS':
-            sums = a
+        item = dict(a, url=url)
+        if UPDATE_ASSET_RE.match(item['name']):
+            pkg = item
+        elif item['name'] == 'SHA256SUMS':
+            sums = item
     return pkg, sums
 
 
@@ -191,12 +250,15 @@ def verify_package(path, expected):
         return False
 
 
-def download_file(url, dest, progress=None, opener=None, timeout=60):
-    """流式下载官方资产；progress(已下字节, 总字节) 回调。返回 dest。"""
-    if not url.startswith(OFFICIAL_ASSET_PREFIX):
+def download_file(url, dest, progress=None, opener=None, timeout=60,
+                  source_prefix=''):
+    """流式下载官方资产（可经已知镜像前缀）；progress 回调。返回 dest。"""
+    official = normalize_asset_url(url)
+    if not official:
         raise ValueError('非官方下载地址，拒绝下载')
     req = urllib.request.Request(
-        url, headers={'User-Agent': 'PhoneShare-Updater'})
+        mirror_url(official, source_prefix),
+        headers={'User-Agent': 'PhoneShare-Updater'})
     open_fn = opener.open if opener is not None else urllib.request.urlopen
     done = 0
     with open_fn(req, timeout=timeout) as resp, open(dest, 'wb') as out:
@@ -210,6 +272,32 @@ def download_file(url, dest, progress=None, opener=None, timeout=60):
             if progress:
                 progress(done, total)
     return dest
+
+
+def download_with_fallback(url, dest, preferred_source='', progress=None,
+                           opener=None, timeout=60, exclude_first=False):
+    """按源回退链下载官方资产，返回实际成功的源前缀。
+
+    preferred_source（检查更新成功的那条源）优先；exclude_first=True 时
+    把它排到最后——下载 SHA256SUMS 用，优先与更新包走不同源交叉核对，
+    全部其他源失败才回退同一源。全部失败抛末次异常并清掉残缺文件。
+    """
+    sources = ordered_update_sources(preferred_source)
+    if exclude_first and len(sources) > 1:
+        sources = sources[1:] + sources[:1]
+    last_error = None
+    for prefix in sources:
+        try:
+            download_file(url, dest, progress=progress, opener=opener,
+                          timeout=timeout, source_prefix=prefix)
+            return prefix
+        except Exception as ex:
+            last_error = ex
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+    raise last_error
 
 
 def safe_extract(zip_path, dest_dir):
